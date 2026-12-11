@@ -24,7 +24,10 @@ import { EffectComposer } from "three/examples/jsm/postprocessing/EffectComposer
 import { RenderPass } from "three/examples/jsm/postprocessing/RenderPass.js";
 import { ShaderPass } from "three/examples/jsm/postprocessing/ShaderPass.js";
 import { FullScreenQuad, Pass } from "three/examples/jsm/postprocessing/Pass.js";
+import { GTAOPass } from "three/examples/jsm/postprocessing/GTAOPass.js";
+import { UnrealBloomPass } from "three/examples/jsm/postprocessing/UnrealBloomPass.js";
 import * as Telemetry from "./telemetry";
+import { HD, hdPart } from "./hd";
 
 // tone mapping (ACES, as every page sets the renderer) and the screen's sRGB, then the grade
 const RetroShader = {
@@ -164,12 +167,15 @@ export class Post {
   private deep = false;
   /** Screen pixels per CSS pixel the page asked the renderer for; the renderer itself is held at 1. */
   private ratio: number;
+  private ao: GTAOPass | null = null;
+  private bloom: UnrealBloomPass | null = null;
 
   /** retro: the colour grade; lowRes: draw at the chosen resolution (normally about 540 lines) rather than full.
    *  plain: an 8-bit buffer with no multisampling, for graphics chips that can't be trusted with more (safegfx.ts). */
   constructor(private renderer: THREE.WebGLRenderer, private camera: THREE.PerspectiveCamera, retro: boolean, private lowRes: boolean,
     plain = false, samples = 4) {
     resStep = storedRes();
+    if (HD) { retro = false; this.lowRes = false; }
     this.ratio = renderer.getPixelRatio();   // the crash guard (safegfx.ts) may have turned it down since this module loaded
     const target = new THREE.WebGLRenderTarget(1, 1, plain ? { type: THREE.UnsignedByteType, samples: 0 } : { type: THREE.HalfFloatType, samples });
     this.composer = new EffectComposer(renderer, target);
@@ -182,12 +188,18 @@ export class Post {
     (this.retro.material as THREE.ShaderMaterial).toneMapped = false;
     let fx = retro;
     try { fx &&= localStorage.getItem(FX_KEY) !== "0"; } catch { /* storage may be blocked */ }
+    if (HD) fx = false;
     this.retro.uniforms.grade.value = fx ? 1 : 0;
     this.edges = new ShaderPass(EdgeShader);
     this.edges.enabled = false;
     this.dof.enabled = false;
-    for (const p of [this.worldPass, this.dof, this.edges, this.weaponPass, this.retro]) this.composer.addPass(p);
-    renderer.domElement.style.imageRendering = "pixelated";
+    if (hdPart("ao")) {
+      this.ao = new GTAOPass(new THREE.Scene(), camera, 1, 1);
+      this.ao.updateGtaoMaterial({ radius: 1.2, distanceExponent: 1.5, thickness: 2, scale: 1.1, samples: 16 });
+    }
+    if (hdPart("bloom")) this.bloom = new UnrealBloomPass(new THREE.Vector2(1, 1), 0.25, 0.6, 1.4);
+    for (const p of [this.worldPass, this.ao, this.dof, this.edges, this.weaponPass, this.bloom, this.retro]) if (p) this.composer.addPass(p);
+    renderer.domElement.style.imageRendering = HD ? "auto" : "pixelated";
   }
 
   setSize() {
@@ -214,6 +226,7 @@ export class Post {
    *  focus: depth of field to draw (only if it's on in Settings). */
   render(world: THREE.Scene, weapon: THREE.Scene | null, edges: { ink: THREE.Color; strength: number } | null = null, focus: Focus | null = null) {
     this.worldPass.scene = world;
+    if (this.ao) this.ao.scene = world;
     // with nothing in your hands (in a car, on a menu) the pass would only clear the depth and draw nothing
     this.weaponPass.enabled = !!weapon && drawsAnything(weapon);
     if (weapon) {

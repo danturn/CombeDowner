@@ -1,5 +1,6 @@
 // Procedural canvas textures, so the game ships no image files.
 import * as THREE from "three";
+import { hdPart } from "./hd";
 
 export function canvas(w: number, h: number): [HTMLCanvasElement, CanvasRenderingContext2D] {
   const c = document.createElement("canvas");
@@ -27,6 +28,7 @@ export function tex(c: HTMLCanvasElement, srgb = true): THREE.CanvasTexture {
  * With cutout, alpha becomes all or nothing.
  */
 export function pixelTex(src: HTMLCanvasElement, w: number, h: number, levels = 20, seed = 1, cutout = false): THREE.CanvasTexture {
+  if (hdPart("tex")) { w = src.width; h = src.height; levels = 255; }
   const [c, g] = canvas(w, h);
   g.imageSmoothingEnabled = true; g.imageSmoothingQuality = "high";
   g.drawImage(src, 0, 0, w, h);
@@ -46,7 +48,7 @@ export function pixelTex(src: HTMLCanvasElement, w: number, h: number, levels = 
   }
   g.putImageData(img, 0, 0);
   const t = tex(c);
-  t.magFilter = THREE.NearestFilter;
+  if (hdPart("tex")) t.anisotropy = 16; else t.magFilter = THREE.NearestFilter;
   return t;
 }
 
