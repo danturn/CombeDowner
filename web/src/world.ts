@@ -88,6 +88,10 @@ export class Geo {
   tri(a: number[], b: number[], c: number[], n: number[], ua: number[], ub: number[], uc: number[], col: number[]) {
     this.vert(a, n, ua, col); this.vert(b, n, ub, col); this.vert(c, n, uc, col);
   }
+  /** A triangle with its own normal and colour at each corner, for rounded shapes. */
+  smoothTri(p: number[][], n: number[][], uv: number[][], col: number[][]) {
+    for (let k = 0; k < 3; k++) this.vert(p[k], n[k], uv[k], col[k]);
+  }
   /** Quad a-b-c-d (counter-clockwise seen from the front). */
   quad(a: number[], b: number[], c: number[], d: number[], n: number[], ua: number[], ub: number[], uc: number[], ud: number[], col: number[]) {
     this.tri(a, b, c, n, ua, ub, uc, col);
@@ -157,6 +161,158 @@ const sub = (a: number[], b: number[]) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]
 const cross = (a: number[], b: number[]) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
 const norm = (a: number[]) => { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
 const dot = (a: number[], b: number[]) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+
+// ---- (HD) hedges shaped like grown, clipped hedges ---------------------------------------------
+/** Smooth noise over the ground, 0 to 1, about a metre apart at f = 1: from the place itself, so
+ *  everyone sees the same hedge and two squares meet without a step. */
+function groundNoise(x: number, y: number, f: number, seed: number) {
+  const X = x * f, Y = y * f, i = Math.floor(X), j = Math.floor(Y), u = X - i, v = Y - j;
+  const h = (a: number, b: number) => hash(Math.imul(a, 73856093) ^ Math.imul(b, 19349663) ^ seed);
+  const su = u * u * (3 - 2 * u), sv = v * v * (3 - 2 * v);
+  return (h(i, j) * (1 - su) + h(i + 1, j) * su) * (1 - sv) + (h(i, j + 1) * (1 - su) + h(i + 1, j + 1) * su) * sv;
+}
+
+/** Whether a hedge's end at (x, y) runs on into another hedge (or off the square, into the next
+ *  one's), so it's left square there rather than rounded off. */
+function hedgeJoins(runs: Line[], b?: number[]) {
+  const C = 2, cells = new Map<string, [number, number[], number[]][]>(), index = new Map<Line, number>();
+  runs.forEach((l, r) => {
+    index.set(l, r);
+    if (barrierLook(l.c).mat !== "leaf") return;
+    for (let i = 0; i < l.p.length - 1; i++) {
+      const a = l.p[i], q = l.p[i + 1];
+      for (let cx = Math.floor(Math.min(a[0], q[0]) / C); cx <= Math.floor(Math.max(a[0], q[0]) / C); cx++)
+        for (let cy = Math.floor(Math.min(a[1], q[1]) / C); cy <= Math.floor(Math.max(a[1], q[1]) / C); cy++) {
+          const k = `${cx},${cy}`;
+          (cells.get(k) ?? cells.set(k, []).get(k)!).push([r * 100000 + i, a, q]);
+        }
+    }
+  });
+  return (l: Line, start: boolean) => {
+    const own = index.get(l)!, [x, y] = l.p[start ? 0 : l.p.length - 1], [ox, oy] = l.p[start ? l.p.length - 1 : 0];
+    if (b && Math.min(x - b[0], b[2] - x, y - b[1], b[3] - y) < 0.6) return true;
+    if (Math.hypot(x - ox, y - oy) < 0.6) return true;   // (a hedge right round, meeting itself)
+    for (let cx = Math.floor(x / C) - 1; cx <= Math.floor(x / C) + 1; cx++) for (let cy = Math.floor(y / C) - 1; cy <= Math.floor(y / C) + 1; cy++)
+      for (const [id, a, q] of cells.get(`${cx},${cy}`) ?? []) {
+        if (Math.floor(id / 100000) === own) continue;
+        const ex = q[0] - a[0], ey = q[1] - a[1], f = Math.max(0, Math.min(1, ((x - a[0]) * ex + (y - a[1]) * ey) / (ex * ex + ey * ey || 1)));
+        if (Math.hypot(a[0] + ex * f - x, a[1] + ey * f - y) < 0.6) return true;
+      }
+    return false;
+  };
+}
+
+/** A hedge as a clipped hedge looks: a loaf in section, a little wider at the foot, with rounded
+ *  shoulders; its height and thickness wander a few centimetres along it; a free end is rounded off.
+ *  Drawing only: where it stands and how tall it counts as for the game are the run's own. */
+function shapedHedge(run: Line, l: Line, g: Geo, col: number[], t: number, hh: number, joined: (l: Line, start: boolean) => boolean, Z0: number, drawnGround: (x: number, z: number) => number) {
+  const p = l.p, last = p.length - 1;
+  const segN = (i: number) => { const a = p[i], q = p[i + 1], len = Math.hypot(q[0] - a[0], q[1] - a[1]) || 1; return [(q[1] - a[1]) / len, -(q[0] - a[0]) / len]; };
+  // stations along the run: each point, mitred at its corner, and more between them for the wander
+  type St = { x: number; y: number; nx: number; ny: number; k: number; top: number; z: number; along: number; dir: number[] };
+  const st: St[] = [];
+  let along = 0;
+  const free = [!joined(run, true), !joined(run, false)];
+  for (let i = 0; i < last; i++) {
+    const a = p[i], q = p[i + 1], len = Math.hypot(q[0] - a[0], q[1] - a[1]);
+    const n0 = i > 0 ? segN(i - 1) : segN(0), n1 = segN(i), n2 = i + 1 < last ? segN(i + 1) : segN(i);
+    const mitre = (u: number[], v: number[]) => {
+      let mx = u[0] + v[0], my = u[1] + v[1];
+      const ml = Math.hypot(mx, my) || 1; mx /= ml; my /= ml;
+      return [mx, my, 1 / Math.max(0.5, mx * v[0] + my * v[1])];
+    };
+    const ma = mitre(n0, n1), mq = mitre(n1, n2), dir = [(q[0] - a[0]) / (len || 1), (q[1] - a[1]) / (len || 1)];
+    const ta = barrierTop(l, i, Z0), tq = barrierTop(l, i + 1, Z0);
+    const fs = [0];
+    const steps = Math.max(1, Math.ceil(len / 3));
+    for (let s = 1; s < steps; s++) fs.push(s / steps);
+    // (a station just in from a free end, where its rounding starts)
+    if (free[0] && i === 0 && len > 0.8) fs.splice(1, 0, Math.min(0.35, len * 0.3) / len);
+    if (free[1] && i === last - 1 && len > 0.8) fs.push(1 - Math.min(0.35, len * 0.3) / len);
+    fs.sort((u, v) => u - v);
+    for (const f of fs) {
+      const m = f === 0 ? ma : [n1[0], n1[1], 1];
+      st.push({ x: a[0] + (q[0] - a[0]) * f, y: a[1] + (q[1] - a[1]) * f, nx: m[0], ny: m[1], k: m[2], top: ta + (tq - ta) * f, z: a[2] + (q[2] - a[2]) * f - Z0, along: along + len * f, dir });
+    }
+    if (i === last - 1) st.push({ x: q[0], y: q[1], nx: mq[0], ny: mq[1], k: mq[2], top: tq, z: q[2] - Z0, along: along + len, dir });
+    along += len;
+  }
+  if (st.length < 2) return;
+  const r = Math.min(0.22, 0.45 * t, 0.3 * hh);
+  // each station's section, from one foot over the top to the other: points, normals (across, up), shade
+  const section = (s: St, end: boolean) => {
+    const dw = (groundNoise(s.x, s.y, 0.2, 11) - 0.5) * 0.12, dh = (groundNoise(s.x, s.y, 0.18, 23) - 0.5) * 0.16;
+    const T = (t + dw) * (end ? 0.82 : 1), top = s.top + dh - (end ? 0.07 : 0);
+    // (one bevel each side, lit as a curve, is round enough once its outline frays: hedgeMat)
+    const prof: [number, number, number, number, number][] = [   // across (m), height, normal across, normal up, shade
+      [T + 0.05, NaN, 0.99, 0.12, 0.72], [T, top - r, 0.95, 0.3, 0.95], [T - r, top, 0.3, 0.95, 1],
+    ];
+    const out: { p: number[]; n: number[]; c: number[] }[] = [];
+    for (const side of [-1, 1]) {
+      const list = side < 0 ? prof : [...prof].reverse();
+      for (const [w, h, na, nu, sh] of list) {
+        const ox = s.nx * s.k * w * side, oy = s.ny * s.k * w * side, x = s.x + ox, y = s.y + oy;
+        let z = h;
+        if (Number.isNaN(h)) { const dg = drawnGround(x, -y); z = Math.min(s.z - 0.4, Number.isFinite(dg) ? dg - 0.4 : Infinity); }
+        const nl = Math.hypot(na, nu);
+        out.push({ p: [x, z, -y], n: [s.nx * side * na / nl, nu / nl, -s.ny * side * na / nl], c: col.map((v) => v * sh) });
+      }
+    }
+    return out;
+  };
+  const secs = st.map((s, i) => section(s, (i === 0 && free[0]) || (i === st.length - 1 && free[1])));
+  const arc = (sec: { p: number[] }[]) => { const v = [0]; for (let j = 1; j < sec.length; j++) v.push(v[j - 1] + Math.hypot(sec[j].p[0] - sec[j - 1].p[0], sec[j].p[1] - sec[j - 1].p[1], sec[j].p[2] - sec[j - 1].p[2]) / 2); return v; };
+  const tri = (P: number[][], N: number[][], U: number[][], C: number[][]) => {
+    const e1 = sub(P[1], P[0]), e2 = sub(P[2], P[0]), fn = cross(e1, e2), an = [N[0][0] + N[1][0] + N[2][0], N[0][1] + N[1][1] + N[2][1], N[0][2] + N[1][2] + N[2][2]];
+    if (dot(fn, an) >= 0) g.smoothTri(P, N, U, C);
+    else g.smoothTri([P[0], P[2], P[1]], [N[0], N[2], N[1]], [U[0], U[2], U[1]], [C[0], C[2], C[1]]);
+  };
+  for (let i = 0; i < st.length - 1; i++) {
+    const A = secs[i], B = secs[i + 1], va = arc(A), vb = arc(B), ua = st[i].along / 2, ub = st[i + 1].along / 2;
+    for (let j = 0; j < A.length - 1; j++) {
+      tri([A[j].p, B[j].p, B[j + 1].p], [A[j].n, B[j].n, B[j + 1].n], [[ua, va[j]], [ub, vb[j]], [ub, vb[j + 1]]], [A[j].c, B[j].c, B[j + 1].c]);
+      tri([A[j].p, B[j + 1].p, A[j + 1].p], [A[j].n, B[j + 1].n, A[j + 1].n], [[ua, va[j]], [ub, vb[j + 1]], [ua, va[j + 1]]], [A[j].c, B[j + 1].c, A[j + 1].c]);
+    }
+  }
+  // the ends: a free one closes in a rounded nose a little beyond its last section, a joined one flat
+  for (const [k, out] of [[0, -1], [st.length - 1, 1]]) {
+    const s = st[k], sec = secs[k], isFree = free[k === 0 ? 0 : 1], push = isFree ? 0.14 : 0;
+    const d = [s.dir[0] * out, s.dir[1] * out], mid = (sec[0].p[1] + sec[2].p[1]) / 2;
+    const nose = [s.x + d[0] * push, isFree ? mid + 0.1 : mid, -(s.y + d[1] * push)], dn = [d[0], 0, -d[1]];
+    const bend = (n: number[]) => (isFree ? norm([n[0] * 0.5 + dn[0], n[1] * 0.5, n[2] * 0.5 + dn[2]]) : dn);
+    // (the leaves laid square on to the end, across and up it)
+    const cap = (q: number[]) => [(q[0] * s.nx - q[2] * s.ny) / 2, q[1] / 2];
+    if (!isFree) {
+      for (let j = 1; j < sec.length - 1; j++) tri([sec[0].p, sec[j].p, sec[j + 1].p], [dn, dn, dn], [cap(sec[0].p), cap(sec[j].p), cap(sec[j + 1].p)], [sec[0].c, sec[j].c, sec[j + 1].c]);
+      continue;
+    }
+    for (let j = 0; j < sec.length; j++) {
+      const a = sec[j], b = sec[(j + 1) % sec.length];
+      tri([nose, a.p, b.p], [dn, bend(a.n), bend(b.n)], [cap(nose), cap(a.p), cap(b.p)], [col, a.c, b.c]);
+    }
+  }
+}
+
+/** (HD) A hedge's leaves: where its rounded shoulders make its outline, close to, the outline breaks
+ *  up into sprays of leaves; through the gaps you see into the hedge, in its own shade. Its sides and
+ *  top stay whole, so it still reads as clipped. */
+function hedgeMat(map: THREE.Texture) {
+  const m = new THREE.MeshLambertMaterial({ map, vertexColors: true, side: THREE.DoubleSide });
+  if (!hdPart("grain")) return m;
+  m.onBeforeCompile = (sh) => {
+    sh.fragmentShader = sh.fragmentShader.replace("#include <normal_fragment_begin>", `#include <normal_fragment_begin>
+      {
+        vec3 hw = normalize((vec4(normal, 0.0) * viewMatrix).xyz);
+        float d = length(vViewPosition), rim = 1.0 - abs(dot(normal, normalize(vViewPosition)));
+        float shoulder = smoothstep(0.25, 0.5, hw.y) * (1.0 - smoothstep(0.88, 0.97, hw.y));
+        float fray = shoulder * smoothstep(0.45, 0.85, rim) * (1.0 - smoothstep(12.0, 30.0, d)) * 0.75;
+        if (gl_FrontFacing && hdNoise(vHdWorld * 9.0) * 0.65 + hdNoise(vHdWorld * 2.7) * 0.35 < fray) discard;
+        if (!gl_FrontFacing) diffuseColor.rgb *= 0.4;
+      }`);
+  };
+  m.customProgramCacheKey = () => "hedgeLeaves";
+  return m;
+}
 
 /** Add a quad whose front faces along `out` (so winding never needs thinking about). */
 function facing(g: Geo, a: number[], b: number[], c: number[], d: number[], out: number[], ua: number[], ub: number[], uc: number[], ud: number[], col: number[]) {
@@ -4491,6 +4647,7 @@ function* worldGen(map: GameMap, lent: Shared | null, into?: THREE.Group): Gener
     if (spec.mat === "steel") { crashBarrier(l, g, spec.col); return; }
     const tint = hash(Math.round(l.p[0][0] * 7 + l.p[0][1] * 13)) * 0.12 + 0.94;
     const col = spec.col.map((c) => c * tint);
+    if (spec.mat === "leaf" && hedgeJoined) { shapedHedge(run, l, g, col, t, hh, hedgeJoined, Z0, drawnGround); return; }
     // each corner of the run is mitred, so the faces of one stretch meet the next's with no gap or seam
     const side: number[][] = l.p.map(() => [0, 0]);
     const unitN = (i: number) => {
@@ -4536,6 +4693,7 @@ function* worldGen(map: GameMap, lent: Shared | null, into?: THREE.Group): Gener
       along += len;
     }
   };
+  const hedgeJoined = hdPart("hedge") ? hedgeJoins(D.br, D.b) : null;
   if (retaining.length) {
     const spec = barrierLook(D.gs!.w);
     for (const [A, B, C, Dq, out, [u, l]] of retaining)
@@ -4567,7 +4725,7 @@ function* worldGen(map: GameMap, lent: Shared | null, into?: THREE.Group): Gener
     brick: new THREE.MeshLambertMaterial({ map: laid(TX.wall("brick", false), 2), vertexColors: true }),
     render: new THREE.MeshLambertMaterial({ map: laid(TX.wall("render", false), 2), vertexColors: true }),
     // (a hedge's privet or beech leaves are half the size of a tree's)
-    leaf: new THREE.MeshLambertMaterial({ map: hdPart("photo") ? denser(TX.leaves(), 2) : TX.leaves(), vertexColors: true }),
+    leaf: hdPart("hedge") ? hedgeMat(denser(TX.leaves(), 2)) : new THREE.MeshLambertMaterial({ map: hdPart("photo") ? denser(TX.leaves(), 2) : TX.leaves(), vertexColors: true }),
     wood: new THREE.MeshLambertMaterial({ map: TX.boards(), vertexColors: true, side: THREE.DoubleSide }),
     iron: new THREE.MeshLambertMaterial({ map: TX.railings(), vertexColors: true, alphaTest: 0.5, side: THREE.DoubleSide }),
     steel: new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide }),

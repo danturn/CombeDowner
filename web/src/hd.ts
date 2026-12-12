@@ -4,8 +4,9 @@ import * as THREE from "three";
 // a small palette, full resolution with no colour grade, soft shade in corners and a glow round
 // bright things. For comparing pictures only; nothing here goes over the network.
 export const HD = new URLSearchParams(location.search).get("hd") === "1";
-/** Which parts of the trial are on (?hdparts= any of tex,photo,grain,relief,glass,ao,bloom; if not
- *  given, all but ao, which costs half the frame rate for shade that barely shows). */
+/** Which parts of the trial are on (?hdparts= any of tex,photo,grain,relief,glass,ao,bloom,shape,hedge;
+ *  shape is the trees' shapes, hedge the hedges'; if not given, all but ao, which costs half the
+ *  frame rate for shade that barely shows). */
 const parts = new URLSearchParams(location.search).get("hdparts")?.split(",");
 export const hdPart = (p: string) => HD && (parts ? parts.includes(p) : p !== "ao");
 

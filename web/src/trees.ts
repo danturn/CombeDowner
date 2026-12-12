@@ -41,19 +41,19 @@ interface Crown { cy: number; rad: number; bottom: number; top: number }
  * lean out from the middle of the whole crown so it lights as one soft mass, and vertex colours
  * darken it underneath and deep inside.
  */
-function lump(detail: number, c: number[], rad: number[], crown: Crown, shade: number, seed: number, uvScale: number) {
+function lump(detail: number, c: number[], rad: number[], crown: Crown, shade: number, seed: number, uvScale: number, mass = 1.2, bumpy = 0.2) {
   const g = new THREE.IcosahedronGeometry(1, detail);
   const pos = g.attributes.position as THREE.BufferAttribute, uv = g.attributes.uv as THREE.BufferAttribute;
   const nor = new Float32Array(pos.count * 3), col = new Float32Array(pos.count * 3);
   for (let i = 0; i < pos.count; i++) {
     const x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
     // the bump depends only on the unit-sphere point, so shared corners stay joined
-    const bump = 1 + 0.2 * Math.sin(x * 4.1 + seed) * Math.sin(y * 3.7 + seed * 1.3) * Math.sin(z * 4.3 + seed * 0.7);
+    const bump = 1 + bumpy * Math.sin(x * 4.1 + seed) * Math.sin(y * 3.7 + seed * 1.3) * Math.sin(z * 4.3 + seed * 0.7);
     const px = c[0] + x * rad[0] * bump, py = c[1] + y * rad[1] * bump, pz = c[2] + z * rad[2] * bump;
     pos.setXYZ(i, px, py, pz);
     const ox = px / crown.rad, oy = (py - crown.cy) / crown.rad, oz = pz / crown.rad;
     const ol = Math.hypot(ox, oy, oz) || 1;
-    const nx = x + ox / ol * 1.2, ny = y + oy / ol * 1.2 + 0.25, nz = z + oz / ol * 1.2, nl = Math.hypot(nx, ny, nz) || 1;
+    const nx = x + ox / ol * mass, ny = y + oy / ol * mass + 0.25, nz = z + oz / ol * mass, nl = Math.hypot(nx, ny, nz) || 1;
     nor.set([nx / nl, ny / nl, nz / nl], i * 3);
     const up = Math.min(1, Math.max(0, (py - crown.bottom) / (crown.top - crown.bottom)));
     const ao = shade * (0.55 + 0.4 * up + 0.2 * Math.min(1, ol));
@@ -156,6 +156,138 @@ function trunkGeo() {
   return mergeGeometries(parts)!;
 }
 
+// ---- (HD) more lifelike shapes ----------------------------------------------------------------
+// Boughs leave the trunk at these turns (radians, in the tree's own frame), and each crown keeps a
+// gap open over the first, so you see sky and a bough through it rather than a solid ball.
+const BOUGHS = [0.5, 2.6, 4.4];
+/** The three broadleaf shapes, for a tree of size 1: where the crown's middle is, how wide and tall
+ *  it is, how many lumps make it and how far it's pushed off to one side. The leader trunk tops
+ *  out at TRUNK_TOP, inside every one of them. */
+const SHAPES = [
+  { cy: 5.05, rx: 2.75, ry: 2.15, n: 17, off: 0.15 },   // broad and spreading: oak, sycamore
+  { cy: 5.55, rx: 1.9, ry: 2.6, n: 15, off: 0.1 },      // tall and narrow: lime, hornbeam
+  { cy: 4.75, rx: 2.35, ry: 1.9, n: 14, off: 0.35 },    // a smaller garden tree, lopsided: cherry, rowan
+];
+/** The lumps of an HD crown: outer ones round the outline, of varied size, sagging into a ragged
+ *  underside, with a gap over the first bough; and a dark core, kept back from the gap. */
+function shapedParts(shape: number, seed: number) {
+  const S = SHAPES[shape], r = rng(seed);
+  const ox = S.off * (r() - 0.5) * 2, oz = S.off * (r() - 0.5) * 2;
+  // (low on the crown, so the bough crosses it and goes on up into leaves rather than ending in it)
+  const gapA = BOUGHS[0] + (r() - 0.5) * 0.3, gapY = -0.5 + r() * 0.2;
+  const outer: { c: number[]; rad: number[] }[] = [], core: { c: number[]; rad: number[] }[] = [];
+  const base = 0.42 * Math.min(S.rx, S.ry * 1.15);
+  for (let i = 0, made = 0; made < S.n && i < S.n * 3; i++) {
+    // spread evenly over the crown's surface (a golden-angle spiral), then jostled
+    const t = (i + 0.5) / (S.n * 1.25), y = 1 - 2 * t, a = i * 2.39996 + r() * 0.5;
+    if (y < -0.8) continue;   // (no lumps right under the middle: the underside stays open)
+    const ring = Math.sqrt(1 - y * y), dx = Math.cos(a) * ring, dz = Math.sin(a) * ring;
+    const gap = Math.hypot(Math.cos(a) - Math.cos(gapA), Math.sin(a) - Math.sin(gapA)) * ring + Math.abs(y - gapY) * 1.6;
+    if (gap < 0.42) continue;
+    const size = base * (0.65 + r() * 0.55) * (y > 0.5 ? 0.85 : 1), push = 0.72 + r() * 0.12;
+    // round the bottom of the outline lumps hang lower, some more than others
+    const sag = y < 0.1 ? (0.2 + r() * 0.4) * (1 - Math.max(0, y) * 4) : 0;
+    outer.push({ c: [ox * (y + 1) / 2 + dx * S.rx * push, S.cy + y * S.ry * push - sag, oz * (y + 1) / 2 + dz * S.rx * push], rad: [size, size * (0.75 + r() * 0.2), size * (0.9 + r() * 0.2)] });
+    made++;
+  }
+  // the core fills the middle (seen through the leaves' gaps as shade), but not behind the gap
+  for (let k = 0; k < 3; k++) {
+    const a = gapA + Math.PI + (k - 1) * 1.4, d = S.rx * 0.22;
+    core.push({ c: [ox * 0.5 + Math.cos(a) * d, S.cy + (k - 1) * 0.35 * S.ry, oz * 0.5 + Math.sin(a) * d], rad: [S.rx * 0.55, S.ry * 0.5, S.rx * 0.55] });
+  }
+  return { outer, core, crown: { cy: S.cy, rad: Math.max(S.rx, S.ry), bottom: S.cy - S.ry - 0.4, top: S.cy + S.ry } as Crown };
+}
+
+/** (HD) How much a crown's lumps are lit as one mass rather than each as a ball. */
+const MASS = 2.2;
+/** An HD broadleaf crown. Close up: every lump, finely made, and the core; middle distance: only the
+ *  bigger lumps, coarse and swollen to cover for the rest, so the outline holds as it changes; lod 2:
+ *  the shadows' blob, sized to the shape. */
+function shapedCrown(lod: number, shape: number) {
+  const seed = 101 + shape * 37, { outer, core, crown } = shapedParts(shape, seed);
+  if (lod === 2) {
+    const S = SHAPES[shape];
+    return mergeGeometries([lump(0, [0, S.cy, 0], [S.rx * 1.05, S.ry * 1.05, S.rx * 1.05], crown, 1, seed, 5)])!;
+  }
+  if (lod === 1) {
+    const big = outer.map((p, k) => [p.rad[0], k]).sort((a, b) => b[0] - a[0]).slice(0, 9).map(([, k]) => outer[k]);
+    const geos = big.map((p, k) => lump(0, p.c, p.rad.map((v) => v * COARSE * 1.12), crown, 1, seed + k * 7.3, 5, MASS, 0.28));
+    geos.push(...core.map((p, k) => lump(0, p.c, p.rad.map((v) => v * 1.15), crown, 0.8, seed + k * 3.1 + 50, 4)));
+    return mergeGeometries(geos)!;
+  }
+  const geos = outer.map((p, k) => lump(1, p.c, p.rad, crown, 1, seed + k * 7.3, 5, MASS, 0.28));
+  geos.push(...core.map((p, k) => lump(0, p.c, p.rad, crown, 0.6, seed + k * 3.1 + 50, 4, MASS)));
+  return mergeGeometries(geos)!;
+}
+
+/** An HD conifer: tiers whose rims droop and fray unevenly, each a little off true and of its own
+ *  size, rather than a stack of machined cones. lod 1 is the same tiers with fewer sides. */
+function shapedConifer(lod: number) {
+  if (lod === 2) return coniferCrown(2);
+  const r = rng(29), geos: THREE.BufferGeometry[] = [];
+  const tiers = 7, sides = lod === 0 ? 12 : 7;
+  for (let k = 0; k < tiers; k++) {
+    const f = k / tiers, R = 2.3 * (1 - f * 0.82) * (0.88 + r() * 0.24), h = 2.3 * (1 - f * 0.35) * (0.85 + r() * 0.3);
+    const y = 1.9 + f * 6.9 + (r() - 0.5) * 0.25, tx = (r() - 0.5) * 0.2, tz = (r() - 0.5) * 0.2, ph = r() * 6.28, ph2 = r() * 6.28;
+    for (const inner of lod === 0 && k < tiers - 1 ? [false, true] : [false]) {
+      const n = inner ? 7 : sides, rr = inner ? 0.6 : 1;
+      const pos: number[] = [], nor: number[] = [], col: number[] = [], uv: number[] = [];
+      const ring = (j: number, s: number) => {
+        const a = (j / n) * Math.PI * 2, wob = 1 + 0.16 * Math.sin(a * 3 + ph) + 0.09 * Math.sin(a * 7 + ph2);
+        const rad = R * rr * s * (s > 0.9 ? wob : 1 + (wob - 1) * 0.4);
+        // the outer part bends down under its own weight: the rim hangs below where a cone would end
+        const droop = s > 0.9 ? 0.3 + 0.35 * R / 2.3 + 0.2 * Math.sin(a * 5 + ph2) : 0;
+        const py = s === 0 ? y + h : s < 0.9 ? y + h * 0.4 : y - droop;
+        const x = Math.cos(a) * rad + tx * (1 - s), z = Math.sin(a) * rad + tz * (1 - s);
+        return { p: [x, py, z], a, s };
+      };
+      const vert = (v: { p: number[]; a: number; s: number }, u: number) => {
+        pos.push(...v.p);
+        const l = Math.hypot(v.p[0], v.p[2]) || 1, ny = v.s === 0 ? 1.6 : 0.9, nl = Math.hypot(v.p[0] / l, ny, v.p[2] / l);
+        nor.push(v.p[0] / l / nl, ny / nl, v.p[2] / l / nl);
+        const ao = (inner ? 0.55 : 1) * (v.s === 0 ? 1 : v.s < 0.9 ? 0.85 : 0.6) * (0.8 + 0.25 * f);
+        col.push(ao, ao, ao);
+        uv.push(u * 7, (1 - v.s) * 2);
+      };
+      const levels = lod === 0 && !inner ? [0, 0.55, 1] : [0, 1];
+      for (let j = 0; j < n; j++) {
+        for (let L = 0; L < levels.length - 1; L++) {
+          const a0 = ring(j, levels[L]), a1 = ring(j + 1, levels[L]), b0 = ring(j, levels[L + 1]), b1 = ring(j + 1, levels[L + 1]);
+          if (levels[L] === 0) { vert(a0, (j + 0.5) / n); vert(b1, (j + 1) / n); vert(b0, j / n); continue; }
+          vert(a0, j / n); vert(b1, (j + 1) / n); vert(b0, j / n);
+          vert(a0, j / n); vert(a1, (j + 1) / n); vert(b1, (j + 1) / n);
+        }
+      }
+      const g = new THREE.BufferGeometry();
+      g.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
+      g.setAttribute("normal", new THREE.Float32BufferAttribute(nor, 3));
+      g.setAttribute("color", new THREE.Float32BufferAttribute(col, 3));
+      g.setAttribute("uv", new THREE.Float32BufferAttribute(uv, 2));
+      geos.push(g);
+    }
+  }
+  return mergeGeometries(geos)!;
+}
+
+/** An HD trunk: flared at the roots, a little bent, forking into the three boughs of BOUGHS that
+ *  climb into the crown, with smaller limbs off them. near: more sides and the smaller limbs; the
+ *  middle distance has the same boughs, plainer. */
+function shapedTrunk(near: boolean) {
+  const s = near ? 1 : 0, sides = [5, 8][s + 0] as number, thin = [4, 6][s] as number;
+  const parts = [
+    limb([0, -0.3, 0], [0, 0.45, 0], near ? 0.44 : 0.36, 0.27, sides),
+    limb([0, 0.45, 0], [0.07, 1.8, 0.03], 0.27, 0.235, sides),
+    limb([0.07, 1.8, 0.03], [0.02, 2.9, -0.04], 0.235, 0.2, sides),
+    limb([0.02, 2.9, -0.04], [0.12, TRUNK_TOP, 0.06], 0.17, 0.07, thin),
+  ];
+  BOUGHS.forEach((a, k) => {
+    const h = 2.55 + k * 0.3, mid = [Math.cos(a) * 0.95, h + 1.35, Math.sin(a) * 0.95], end = [Math.cos(a + 0.2) * 1.3, h + 2.4, Math.sin(a + 0.2) * 1.3];
+    parts.push(limb([0.02, h, -0.03], mid, 0.15, 0.1, thin), limb(mid, end, 0.1, 0.035, near ? 5 : 4));
+    if (near) parts.push(limb(mid, [Math.cos(a - 0.5) * 1.35, h + 1.9, Math.sin(a - 0.5) * 1.35], 0.06, 0.025, 4));
+  });
+  return mergeGeometries(parts)!;
+}
+
 export interface Vegetation {
   update(px: number, pz: number, dt: number): void;
   /** Seconds of wind, shared by every swaying material. */
@@ -172,9 +304,11 @@ export interface VegetationKit {
   look: Region["trees"];
   /** leaf[tree or shrub][lod], each blending into the next level by its own share of a dither */
   leaf: THREE.Material[][]; bark: THREE.Material; flat: THREE.Material[];
+  /** (HD) the close trunks' bark, blending into the middle ones' (bark) as the crowns do */
+  barkNear: THREE.Material | null;
   /** Where the player is and where each kind changes level (view.ts), for the blends. */
   eye: THREE.Vector2; to: THREE.Vector3[];
-  geo: { trunk: THREE.BufferGeometry; broad: THREE.BufferGeometry[][]; cone: THREE.BufferGeometry[]; shrub: THREE.BufferGeometry[] };
+  geo: { trunk: THREE.BufferGeometry; trunkNear: THREE.BufferGeometry | null; broad: THREE.BufferGeometry[][]; cone: THREE.BufferGeometry[]; shrub: THREE.BufferGeometry[] };
 }
 /**
  * A patch of trees or shrubs: crown meshes by detail level and kind, the trunks that go with the
@@ -184,6 +318,7 @@ export interface VegetationKit {
 interface Chunk {
   x: number; z: number; r: number; range: number; meshes: THREE.InstancedMesh[][]; to: number[];
   trunk: THREE.InstancedMesh | null; tmat: Float32Array | null;   // trunks, and where each plant's goes
+  trunkNear: THREE.InstancedMesh | null;   // (HD) the close trunks, the others being the middle distance's
   shade: THREE.InstancedMesh[]; shadeTrunk: THREE.InstancedMesh | null;   // the far ones' shadows: cheaper crowns and trunks only the sun sees
   flat: THREE.InstancedMesh; cell: THREE.InstancedBufferAttribute; cells: number[];   // the pictures, which one each, and each kind's
   holder: THREE.Group;   // all of its meshes, hidden at once when it's out of range (quicker than hiding each)
@@ -225,7 +360,11 @@ const SLACK = 6;
 const NEAR_DIM = 0.85, DIM_FROM = 40, DIM_TO = 140;
 /** The flat pictures are drawn from this many sides of each plant, and the nearest two blended. */
 const SIDES = 8;
-const KINDS = 4;   // two broadleaf trees, a conifer, a shrub
+/** (HD) Trees get more lifelike shapes: three shapes of broadleaf rather than two, each tree leaning
+ *  a little its own way, crowns of more and smaller lumps, boughs, drooping conifer tiers. */
+const SHAPED = hdPart("shape");
+const BROAD = SHAPED ? 3 : 2, CONE = BROAD, SHRUB_CELL = BROAD + 1;
+const KINDS = BROAD + 2;   // the broadleaf trees, a conifer, a shrub
 
 // Which share of a 4 x 4 dither each part of a plant keeps, at its distance: the parts' shares add up
 // to the whole, so a plant crossing from one level to the next stipples across without a gap or a
@@ -298,7 +437,7 @@ function vegetationKit(look: Region["trees"]): VegetationKit {
         {
           vec3 fn = normalize(cross(dFdx(vViewPosition), dFdy(vViewPosition)));
           float rim = 1.0 - abs(dot(fn, normalize(vViewPosition))), d = length(vViewPosition);
-          float fray = smoothstep(0.45, 0.9, rim) * (1.0 - smoothstep(15.0, 40.0, d)) * mix(0.7, 0.45, smoothstep(8.0, 30.0, d));
+          float fray = smoothstep(${SHAPED ? "0.35" : "0.45"}, 0.9, rim) * (1.0 - smoothstep(15.0, 40.0, d)) * mix(${SHAPED ? "0.85" : "0.7"}, 0.45, smoothstep(${SHAPED ? "5.0" : "8.0"}, 30.0, d));
           if (hdNoise(vHdWorld * 6.0) * 0.7 + hdNoise(vHdWorld * 1.7) * 0.3 < fray) discard;
           if (!gl_FrontFacing) hdBack = smoothstep(6.0, 20.0, d) * (1.0 - smoothstep(50.0, 70.0, d));
           // (and the undersides of a conifer's tiers, seen edge on at its outline)
@@ -320,17 +459,23 @@ function vegetationKit(look: Region["trees"]): VegetationKit {
   };
   const leaf = [[leafMat(0, PART.near), leafMat(0, PART.mid)], [leafMat(1, PART.near), leafMat(1, PART.mid)]];
   const barkTex = TX.bark();
-  const bark = new THREE.MeshLambertMaterial({ color: hdPart("photo") ? "#a89a8a" : "#8a7560", map: barkTex });
-  bark.onBeforeCompile = (shader) => {
-    fading(shader, 0, PART.trunk);
-    shader.fragmentShader = shader.fragmentShader.replace("#include <alphatest_fragment>", `#include <alphatest_fragment>
-      ${FADE_TEST}`);
+  const barkMat = (part: number) => {
+    const m = new THREE.MeshLambertMaterial({ color: hdPart("photo") ? "#a89a8a" : "#8a7560", map: barkTex });
+    m.onBeforeCompile = (shader) => {
+      fading(shader, 0, part);
+      shader.fragmentShader = shader.fragmentShader.replace("#include <alphatest_fragment>", `#include <alphatest_fragment>
+        ${FADE_TEST}`);
+    };
+    m.customProgramCacheKey = () => "treeBark";
+    return m;
   };
-  bark.customProgramCacheKey = () => "treeBark";
+  // (with close trunks of their own, the plain ones only fill the middle distance)
+  const bark = barkMat(SHAPED ? PART.mid : PART.trunk), barkNear = SHAPED ? barkMat(PART.near) : null;
   const geo = {
-    trunk: trunkGeo(),
-    broad: LODS.map((l) => [broadleafCrown(l, 3), broadleafCrown(l, 17)]),
-    cone: LODS.map((l) => coniferCrown(l)),
+    trunk: SHAPED ? shapedTrunk(false) : trunkGeo(),
+    trunkNear: SHAPED ? shapedTrunk(true) : null,
+    broad: LODS.map((l) => SHAPED ? SHAPES.map((_, k) => shapedCrown(l, k)) : [broadleafCrown(l, 3), broadleafCrown(l, 17)]),
+    cone: LODS.map((l) => SHAPED ? shapedConifer(l) : coniferCrown(l)),
     shrub: LODS.map((l) => shrubGeo(l)),
   };
   // The flat pictures: each quad stands upright on its plant's foot and turns round to face the
@@ -369,7 +514,7 @@ function vegetationKit(look: Region["trees"]): VegetationKit {
           vec3 c = (modelMatrix * instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
           float sx = length(instanceMatrix[0].xyz), sy = length(instanceMatrix[1].xyz), sz = length(instanceMatrix[2].xyz);
           vec3 ax = instanceMatrix[0].xyz / sx, az = instanceMatrix[2].xyz / sz;
-          vec3 frame = aCell < 2.5 ? vec3(${f(tw)}, ${f(th)}, ${f(tb)}) : vec3(${f(sw)}, ${f(sh)}, ${f(sb)});
+          vec3 frame = aCell < ${BROAD}.5 ? vec3(${f(tw)}, ${f(th)}, ${f(tb)}) : vec3(${f(sw)}, ${f(sh)}, ${f(sb)});
           vec3 t = cameraPosition - c; t.y = 0.0;
           bbToCam = length(t) > 0.001 ? normalize(t) : vec3(0.0, 0.0, 1.0);
           vec3 right = cross(vec3(0.0, 1.0, 0.0), bbToCam);
@@ -412,7 +557,7 @@ function vegetationKit(look: Region["trees"]): VegetationKit {
     m.customProgramCacheKey = () => "treeSprites";
     return m;
   };
-  return { time, look, leaf, bark, flat: [flatMat(0), flatMat(1)], eye, to, geo };
+  return { time, look, leaf, bark, barkNear, flat: [flatMat(0), flatMat(1)], eye, to, geo };
 }
 
 /**
@@ -463,15 +608,15 @@ function* plantPicturesBySteps(geo: VegetationKit["geo"], leaf: THREE.Material, 
     r.setScissorTest(prevScissorTest);
   };
   const px = new Uint8Array(w * h * 4), cam = new THREE.OrthographicCamera(-1, 1, 1, -1, 1, 400);
-  const plants: [THREE.BufferGeometry, number][] = [[geo.broad[0][0], 1], [geo.broad[0][1], 1], [geo.cone[0], 0.7], [geo.shrub[0], 0]];
+  const plants: [THREE.BufferGeometry, number][] = [...geo.broad[0].map((g): [THREE.BufferGeometry, number] => [g, 1]), [geo.cone[0], 0.7], [geo.shrub[0], 0]];
   try {
     keep();
     for (let k = 0; k < plants.length; k++) {
       if (k) { giveBack(); yield; keep(); }
       const [crown, trunk] = plants[k];
-      const [fw, fh, fb] = k < 3 ? TX.SPRITE_FRAMES.tree : TX.SPRITE_FRAMES.shrub;
+      const [fw, fh, fb] = k < KINDS - 1 ? TX.SPRITE_FRAMES.tree : TX.SPRITE_FRAMES.shrub;
       scene.add(new THREE.Mesh(crown, leaf));
-      if (trunk) { const t = new THREE.Mesh(geo.trunk, bark); t.scale.y = trunk; scene.add(t); }
+      if (trunk) { const t = new THREE.Mesh(geo.trunkNear ?? geo.trunk, bark); t.scale.y = trunk; scene.add(t); }
       Object.assign(cam, { left: -fw / 2, right: fw / 2, top: fh / 2, bottom: -fh / 2 });
       cam.updateProjectionMatrix();
       for (let side = 0; side < SIDES; side++) {
@@ -533,6 +678,21 @@ function* plantPicturesBySteps(geo: VegetationKit["geo"], leaf: THREE.Material, 
   return { map: t, normals };
 }
 
+/** (HD) Which broadleaf shape a tree at (x, y) of size s takes: small trees are mostly garden trees. */
+function shapeFor(x: number, y: number, s: number) {
+  const h = hash(Math.round(x * 3.7 - y * 5.3) + 911);
+  return s < 0.75 ? (h < 0.55 ? 2 : h < 0.8 ? 0 : 1) : (h < 0.45 ? 0 : h < 0.82 ? 1 : 2);
+}
+/** (HD) Lean a tree's matrix a few degrees its own way, sheared from the foot so the base stays put. */
+const shear = new THREE.Matrix4(), foot = new THREE.Vector3();
+function lean(m: THREE.Matrix4, x: number, y: number) {
+  const kx = (hash(Math.round(x * 17 + y * 3) + 5) - 0.5) * 0.12, kz = (hash(Math.round(x * 2 - y * 19) + 77) - 0.5) * 0.12;
+  foot.setFromMatrixPosition(m);
+  m.setPosition(0, 0, 0);
+  m.premultiply(shear.set(1, kx, 0, 0, 0, 1, 0, 0, 0, kz, 1, 0, 0, 0, 0, 1));
+  m.setPosition(foot);
+}
+
 /**
  * Builds the trees (x, y, ground, size[, 1 in a wood | 0, lift]) and shrubs (x, y, ground, height)
  * into the scene (or any group in it). A lifted tree's crown is raised on a taller trunk, that many
@@ -543,7 +703,7 @@ function* plantPicturesBySteps(geo: VegetationKit["geo"], leaf: THREE.Material, 
  */
 export function buildVegetation(scene: THREE.Object3D, trees: number[][], shrubs: number[][], Z0: number, look: Region["trees"], shared?: VegetationKit,
   woodTop?: (x: number, y: number) => number): Vegetation {
-  const kit = shared ?? vegetationKit(look), { time, leaf, bark, flat: flatMats, geo } = kit;
+  const kit = shared ?? vegetationKit(look), { time, leaf, bark, barkNear, flat: flatMats, geo } = kit;
   const made: THREE.InstancedMesh[] = [], ownGeos: THREE.BufferGeometry[] = [];
   // tints over the leaf texture
   const tint = (c: number[]) => new THREE.Color(c[0], c[1], c[2]);
@@ -568,13 +728,13 @@ export function buildVegetation(scene: THREE.Object3D, trees: number[][], shrubs
   /** Chunk of n plants, laid out by place(i) which sets m4 and returns [kind, colour]; meshes[lod][kind];
    *  cells: each kind's flat picture; trunk and tmat: the trunks, if they're trees, and where each goes. */
   const chunk = (n: number, meshes: THREE.InstancedMesh[][], shadeGeo: THREE.BufferGeometry[], cells: number[], to: number[], place: (i: number) => [number, THREE.Color],
-    trunk: THREE.InstancedMesh | null = null, tmat: Float32Array | null = null) => {
+    trunk: THREE.InstancedMesh | null = null, tmat: Float32Array | null = null, trunkNear: THREE.InstancedMesh | null = null) => {
     // the pictures: one quad, drawn once for each plant far enough off, with which picture it is
     const fg = new THREE.PlaneGeometry(1, 1).translate(0, 0.5, 0);
     const cell = new THREE.InstancedBufferAttribute(new Float32Array(Math.max(1, n)), 1);
     fg.setAttribute("aCell", cell);
     ownGeos.push(fg);
-    const flat = instanced(fg, flatMats[cells[0] === 3 ? 1 : 0], n);
+    const flat = instanced(fg, flatMats[cells[0] === SHRUB_CELL ? 1 : 0], n);
     flat.castShadow = false;
     // the far ones' shadows: plain blobs (and trunks), only in the sun's shadows
     const shadowOnly = (g: THREE.BufferGeometry, m: THREE.Material) => {
@@ -584,11 +744,11 @@ export function buildVegetation(scene: THREE.Object3D, trees: number[][], shrubs
       return s;
     };
     const shade = shadeGeo.map((g, k) => shadowOnly(g, meshes[1][k].material as THREE.Material)), shadeTrunk = trunk ? shadowOnly(trunk.geometry, bark) : null;
-    const all = [...(trunk ? [trunk] : []), ...meshes.flat(), flat, ...shade, ...(shadeTrunk ? [shadeTrunk] : [])];
+    const all = [...(trunk ? [trunk] : []), ...(trunkNear ? [trunkNear] : []), ...meshes.flat(), flat, ...shade, ...(shadeTrunk ? [shadeTrunk] : [])];
     const holder = new THREE.Group();
     for (const m of all) holder.add(m);
     scene.add(holder);
-    const ch: Chunk = { x: 0, z: 0, r: 0, meshes, to, trunk, tmat, shade, shadeTrunk, flat, cell, cells, holder, range: to[to.length - 1], ix: new Float32Array(n), iz: new Float32Array(n), kind: new Int8Array(n),
+    const ch: Chunk = { x: 0, z: 0, r: 0, meshes, to, trunk, tmat, trunkNear, shade, shadeTrunk, flat, cell, cells, holder, range: to[to.length - 1], ix: new Float32Array(n), iz: new Float32Array(n), kind: new Int8Array(n),
       mat: new Float32Array(n * 16), col: new Float32Array(n * 3), sx: Infinity, sz: Infinity, allFar: false };
     const box = new THREE.Box3();
     for (let i = 0; i < n; i++) {
@@ -618,6 +778,7 @@ export function buildVegetation(scene: THREE.Object3D, trees: number[][], shrubs
     for (const lod of ch.meshes) for (const m of lod) m.count = 0;
     ch.flat.count = 0;
     if (ch.trunk) ch.trunk.count = 0;
+    if (ch.trunkNear) ch.trunkNear.count = 0;
     for (const m of ch.shade) m.count = 0;
     if (ch.shadeTrunk) ch.shadeTrunk.count = 0;
     const shadows = FLAT_ALL ? 0 : shadowReach();
@@ -643,7 +804,10 @@ export function buildVegetation(scene: THREE.Object3D, trees: number[][], shrubs
           cell[n] = ch.cells[k];
         }
       }
-      if (ch.trunk && d < t1 + SLACK) copy(ch.trunk, ch.trunk.count++, ch.tmat!, i);
+      if (ch.trunkNear) {
+        if (near) copy(ch.trunkNear, ch.trunkNear.count++, ch.tmat!, i);
+        if (mid) copy(ch.trunk!, ch.trunk!.count++, ch.tmat!, i);
+      } else if (ch.trunk && d < t1 + SLACK) copy(ch.trunk, ch.trunk.count++, ch.tmat!, i);
       // past the crowns, within the shadows' reach, a stand-in for its shadow
       if (far && !mid && d < shadows) {
         const s = k >= 0 ? ch.shade[k] : undefined;
@@ -651,7 +815,7 @@ export function buildVegetation(scene: THREE.Object3D, trees: number[][], shrubs
         if (ch.shadeTrunk) copy(ch.shadeTrunk, ch.shadeTrunk.count++, ch.tmat!, i);
       }
     }
-    for (const m of [...ch.meshes.flat(), ch.flat, ...(ch.trunk ? [ch.trunk] : []), ...ch.shade, ...(ch.shadeTrunk ? [ch.shadeTrunk] : [])]) {
+    for (const m of [...ch.meshes.flat(), ch.flat, ...(ch.trunk ? [ch.trunk] : []), ...(ch.trunkNear ? [ch.trunkNear] : []), ...ch.shade, ...(ch.shadeTrunk ? [ch.shadeTrunk] : [])]) {
       show(m, m.count > 0);
       m.instanceMatrix.needsUpdate = true;
       if (m.instanceColor) m.instanceColor.needsUpdate = true;
@@ -665,32 +829,37 @@ export function buildVegetation(scene: THREE.Object3D, trees: number[][], shrubs
     // trees inside woods are trunks only, the wood canopy drawn as one surface over them; where it's
     // been opened (over a tunnel's mouth, a cutting's banks, the canal) a tree has its own crown
     const canopy = list.map((t) => (t[4] === 1 ? woodTop?.(t[0], t[1]) ?? Infinity : 0));
-    const kind = list.map((_, i) => (canopy[i] > 0 ? -1 : hash(seq++ * 31) < CONIFERS ? 2 : hash(seq * 7 + 3) < 0.5 ? 0 : 1));
+    const kind = list.map((t, i) => (canopy[i] > 0 ? -1 : hash(seq++ * 31) < CONIFERS ? CONE : SHAPED ? shapeFor(t[0], t[1], t[3]) : hash(seq * 7 + 3) < 0.5 ? 0 : 1));
     const count = (k: number) => kind.filter((v) => v === k).length;
     const trunks = instanced(geo.trunk, bark, list.length), tmat = new Float32Array(list.length * 16);
-    const meshes = DRAWN.map((l) => [geo.broad[l][0], geo.broad[l][1], geo.cone[l]].map((g, k) => instanced(g, leaf[0][l], count(k))));
+    const nearTrunks = geo.trunkNear ? instanced(geo.trunkNear, barkNear!, list.length) : null;
+    const meshes = DRAWN.map((l) => [...geo.broad[l], geo.cone[l]].map((g, k) => instanced(g, leaf[0][l], count(k))));
     list.forEach(([x, y, z, s, , lift = 1], i) => {
       const r = hash(Math.round(x * 13 + y * 7));
       q.setFromAxisAngle(up, r * 6.28);
       // conifers have short, hidden trunks; wood trunks reach up into the canopy, their limbs
       // ending inside it however low it is there, not up through its top
-      let tall = s * (kind[i] === 2 ? 0.7 : 1) * lift, wide = s;
+      let tall = s * (kind[i] === CONE ? 0.7 : 1) * lift, wide = s;
       if (kind[i] === -1 && canopy[i] < Infinity) { tall = Math.min(tall, canopy[i] / TRUNK_TOP); wide = Math.min(s, tall * 2); }
+      // (a conifer's boughs are kept in close under its tiers)
+      if (SHAPED && kind[i] === CONE) wide *= 0.55;
       m4.compose(ps.set(x, z - Z0 - 0.1, -y), q, sc.set(wide, tall, wide));
+      if (SHAPED && kind[i] >= 0) lean(m4, x, y);
       m4.toArray(tmat, i * 16);
     });
-    chunk(list.length, meshes, [geo.broad[2][0], geo.broad[2][1], geo.cone[2]], [0, 1, 2], TREE_TO, (i) => {
+    chunk(list.length, meshes, [...geo.broad[2], geo.cone[2]], [...geo.broad[2].keys(), CONE], TREE_TO, (i) => {
       const [x, y, z, s, , lift = 1] = list[i], k = kind[i];
       const r = hash(Math.round(x * 13 + y * 7)), r2 = hash(Math.round(x * 5 - y * 11));
       q.setFromAxisAngle(up, r * 6.28);
       m4.compose(ps.set(x, z - Z0 - 0.1, -y), q, sc.set(s * (0.88 + r2 * 0.24), s * lift * (0.9 + r * 0.2), s * (1.1 - r2 * 0.22)));
-      return [k, k === 2 ? CONIFER : LEAF[Math.floor(r2 * LEAF.length)]];
-    }, trunks, tmat);
+      if (SHAPED && k >= 0) lean(m4, x, y);
+      return [k, k === CONE ? CONIFER : LEAF[Math.floor(r2 * LEAF.length)]];
+    }, trunks, tmat, nearTrunks);
   }
 
   for (const list of group(shrubs, (s) => s)) {
     const meshes = DRAWN.map((l) => [instanced(geo.shrub[l], leaf[1][l], list.length)]);
-    chunk(list.length, meshes, [geo.shrub[2]], [3], SHRUB_TO, (k) => {
+    chunk(list.length, meshes, [geo.shrub[2]], [SHRUB_CELL], SHRUB_TO, (k) => {
       const [x, y, z, h] = list[k];
       const r = hash(Math.round(x * 13 + y * 7));
       q.setFromAxisAngle(up, r * 6.28);
