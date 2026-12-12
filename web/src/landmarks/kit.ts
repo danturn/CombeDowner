@@ -10,6 +10,7 @@ import { paintLight } from "../stainedglass";
 import { nightNow } from "../daylight";
 import { kindOf } from "../kinds";
 import { wetBy, wetLike } from "../water";
+import { laid } from "../hd";
 
 /** Lay a model's texture out by size, tile metres to a repeat, from where each face is in the
  *  set piece: each face takes the two axes it lies across (a wall along x takes x and height). */
@@ -333,13 +334,15 @@ export function glow(mesh: THREE.Object3D, mat: THREE.MeshLambertMaterial, day: 
 }
 
 /** Bath stone, honey-coloured; shade for the darker, weathered parts. */
-export function stone(tint = "#e9d6aa") { return wetBy(lam({ map: once("stone", () => TX.wall("stone", false)), color: tint })); }
+// (in the HD trial laid over the world at the houses' size, as the kit's own coordinates stretch a
+// photograph's courses across tapered and angled faces)
+export function stone(tint = "#e9d6aa") { return wetBy(lam({ map: once("stone", () => laid(TX.landmarkStone() ?? TX.wall("stone", false), 3.4)), color: tint })); }
 /** Bath stone with Georgian sash windows, one to a bay of 3.4 m by a storey, lit after dark. */
 export function georgian(tint = "#ecdcb4") {
   return lam({ map: once("geo", () => TX.wall("stone", true)), color: tint, emissiveMap: once("geoGlow", () => TX.windowGlow("stone")), emissive: "#ffffff", emissiveIntensity: 0 });
 }
 export const plain = (color: string, extra: THREE.MeshLambertMaterialParameters = {}) => lam({ color, ...extra });
-export function slate() { return lam({ map: once("slate", () => TX.roofTiles()), color: "#6a6f78" }); }
+export function slate() { return lam({ map: once("slate", () => TX.roofPhoto("slate") ?? TX.roofTiles()), color: "#6a6f78" }); }
 
 /** Gothic tracery windows: outside (dark glass with stone mullions, lit warm after dark) and
  *  inside (stained glass, glowing with the day). square: square-headed, like the Abbey's east window.
