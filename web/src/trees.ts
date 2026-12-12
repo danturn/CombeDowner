@@ -19,6 +19,7 @@ import { show } from "./cull";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import * as TX from "./textures";
 import { pictureRenderer } from "./itempic";
+import { hdPart, hdTimed, meanOf, photoReady } from "./hd";
 
 /** ?trees=flat: every tree and shrub a flat picture, however close, to try the Duke Nukem look. */
 const FLAT_ALL = typeof location !== "undefined" && new URLSearchParams(location.search).get("trees") === "flat";
@@ -264,6 +265,8 @@ function vegetationKit(look: Region["trees"]): VegetationKit {
     shader.fragmentShader = FADE_FRAG + shader.fragmentShader;
   };
   const foliage = TX.foliage();
+  // (half the leaves' average colour, as light: the least a leaf at a crown's outline is lit)
+  const leafMean = hdPart("grain") ? `vec3(${meanOf(foliage.image as HTMLCanvasElement).map((v) => (v * 0.5).toFixed(4)).join(", ")})` : "";
   const leafMat = (kind: number, part: number) => {
     const m = new THREE.MeshLambertMaterial({ map: foliage, alphaTest: 0.5, side: THREE.DoubleSide, vertexColors: true });
     m.onBeforeCompile = (shader) => {
@@ -285,14 +288,39 @@ function vegetationKit(look: Region["trees"]): VegetationKit {
       // with distance. Insides seen through the gaps are in shadow.
       shader.fragmentShader = shader.fragmentShader.replace("#include <alphatest_fragment>", `${FADE_TEST}
         float aCut = mix(alphaTest, 0.12, smoothstep(18.0, 80.0, length(vViewPosition)));
-        if (diffuseColor.a < aCut) discard;
-        if (!gl_FrontFacing) diffuseColor.rgb *= 0.55;`);
+        if (diffuseColor.a < aCut) discard;${hdPart("grain") ? `
+        // (HD) the crown's lumps fray at their outline into leaves and gaps, so the blob's
+        // polygon edge doesn't show; near only, as further off it would only shimmer, and less as
+        // it goes. What shows through is the crown's inside, in its own shadow: from the middle
+        // distance on it's lifted towards sunlit leaf, so a frayed edge reads as leaves against the
+        // sky rather than a dark ragged halo. (Close up the dark inside gives the crown its depth.)
+        float hdBack = 0.0;
+        {
+          vec3 fn = normalize(cross(dFdx(vViewPosition), dFdy(vViewPosition)));
+          float rim = 1.0 - abs(dot(fn, normalize(vViewPosition))), d = length(vViewPosition);
+          float fray = smoothstep(0.45, 0.9, rim) * (1.0 - smoothstep(15.0, 40.0, d)) * mix(0.7, 0.45, smoothstep(8.0, 30.0, d));
+          if (hdNoise(vHdWorld * 6.0) * 0.7 + hdNoise(vHdWorld * 1.7) * 0.3 < fray) discard;
+          if (!gl_FrontFacing) hdBack = smoothstep(6.0, 20.0, d) * (1.0 - smoothstep(50.0, 70.0, d));
+          // (and the undersides of a conifer's tiers, seen edge on at its outline)
+          hdBack = max(hdBack, smoothstep(0.55, 0.9, rim) * (1.0 - smoothstep(40.0, 55.0, d)));
+        }
+        if (!gl_FrontFacing) diffuseColor.rgb *= mix(0.55, 0.9, hdBack);
+        // (the darkest leaves underneath too, which would show black there)
+        diffuseColor.rgb = mix(diffuseColor.rgb, max(diffuseColor.rgb, vColor * ${leafMean}), hdBack);` : `
+        if (!gl_FrontFacing) diffuseColor.rgb *= 0.55;`}`);
+      // (and close to, the undersides of a conifer's tiers, which otherwise go near black in their
+      // own shadow, take at least some light round them: a dim green, darker the further in)
+      if (hdPart("grain")) shader.fragmentShader = shader.fragmentShader.replace("#include <opaque_fragment>",
+        `outgoingLight = mix(outgoingLight, max(outgoingLight, diffuseColor.rgb * 0.75), hdBack);
+        if (!gl_FrontFacing) outgoingLight = max(outgoingLight, vColor * ${leafMean} * 0.7 * (1.0 - smoothstep(25.0, 40.0, length(vViewPosition))));
+        #include <opaque_fragment>`);
     };
     m.customProgramCacheKey = () => "treeLeaves";
     return m;
   };
   const leaf = [[leafMat(0, PART.near), leafMat(0, PART.mid)], [leafMat(1, PART.near), leafMat(1, PART.mid)]];
-  const bark = new THREE.MeshLambertMaterial({ color: "#8a7560", map: TX.bark() });
+  const barkTex = TX.bark();
+  const bark = new THREE.MeshLambertMaterial({ color: hdPart("photo") ? "#a89a8a" : "#8a7560", map: barkTex });
   bark.onBeforeCompile = (shader) => {
     fading(shader, 0, PART.trunk);
     shader.fragmentShader = shader.fragmentShader.replace("#include <alphatest_fragment>", `#include <alphatest_fragment>
@@ -312,6 +340,18 @@ function vegetationKit(look: Region["trees"]): VegetationKit {
   // Each pixel is lit by the way the crown's surface faced there (a second sheet of the same
   // pictures), so the sunlit tops and shaded sides match the 3D crown's and it doesn't darken.
   const { map: sprites, normals: spriteNormals } = plantPictures(geo, leaf[0][0], bark);
+  // (the photographs come in after the pictures are first drawn: drawn again from them then)
+  // (a plant at a time, a task each, so as not to hold the page up)
+  if (hdPart("photo")) Promise.all([photoReady(foliage), photoReady(barkTex)]).then(() => {
+    const steps = plantPicturesBySteps(geo, leaf[0][0], bark);
+    const step = hdTimed("tree pictures", () => {
+      const s = steps.next();
+      if (!s.done) { setTimeout(step); return; }
+      sprites.dispose(); sprites.image = s.value.map.image; sprites.needsUpdate = true;
+      spriteNormals.dispose(); spriteNormals.image = s.value.normals.image; spriteNormals.needsUpdate = true;
+    });
+    step();
+  });
   const [tw, th, tb] = TX.SPRITE_FRAMES.tree, [sw, sh, sb] = TX.SPRITE_FRAMES.shrub;
   const f = (v: number) => v.toFixed(3);
   const flatMat = (kind: number) => {
@@ -383,6 +423,12 @@ function vegetationKit(look: Region["trees"]): VegetationKit {
  * up, towards you), for the flat material to light it by.
  */
 function plantPictures(geo: VegetationKit["geo"], leaf: THREE.Material, bark: THREE.Material) {
+  const steps = plantPicturesBySteps(geo, leaf, bark);
+  for (;;) { const s = steps.next(); if (s.done) return s.value; }
+}
+
+/** The same, a plant at a time, handing the renderer back between (each next() draws one). */
+function* plantPicturesBySteps(geo: VegetationKit["geo"], leaf: THREE.Material, bark: THREE.Material): Generator<void, { map: THREE.CanvasTexture; normals: THREE.DataTexture }> {
   const CW = 96, CH = 144, UP = 2, w = CW * UP, h = CH * UP;
   const [canvas, g] = TX.canvas(SIDES * CW, KINDS * CH);
   const img = g.createImageData(CW, CH);
@@ -399,16 +445,30 @@ function plantPictures(geo: VegetationKit["geo"], leaf: THREE.Material, bark: TH
   // (bare background faces you, so blurring at the edges doesn't tip the outline's lighting)
   const nw = SIDES * CW, nh = KINDS * CH, nsheet = new Uint8Array(nw * nh * 4).fill(255);
   for (let i = 0; i < nsheet.length; i += 4) nsheet[i] = nsheet[i + 1] = 128;
-  const prevTarget = r.getRenderTarget(), prevColour = r.getClearColor(new THREE.Color()), prevAlpha = r.getClearAlpha();
-  const prevViewport = r.getViewport(new THREE.Vector4()), prevScissor = r.getScissor(new THREE.Vector4()), prevScissorTest = r.getScissorTest();
-  const px = new Uint8Array(w * h * 4), cam = new THREE.OrthographicCamera(-1, 1, 1, -1, 1, 400);
-  const plants: [THREE.BufferGeometry, number][] = [[geo.broad[0][0], 1], [geo.broad[0][1], 1], [geo.cone[0], 0.7], [geo.shrub[0], 0]];
-  try {
+  let prevTarget: THREE.WebGLRenderTarget | null = null, prevAlpha = 1, prevScissorTest = false;
+  const prevColour = new THREE.Color(), prevViewport = new THREE.Vector4(), prevScissor = new THREE.Vector4();
+  const keep = () => {
+    prevTarget = r.getRenderTarget(); r.getClearColor(prevColour); prevAlpha = r.getClearAlpha();
+    r.getViewport(prevViewport); r.getScissor(prevScissor); prevScissorTest = r.getScissorTest();
     r.setRenderTarget(target);
     r.setScissorTest(false);
     r.setViewport(0, 0, w, h);
     r.setClearColor(0x000000, 0);
-    plants.forEach(([crown, trunk], k) => {
+  };
+  const giveBack = () => {
+    r.setRenderTarget(prevTarget);
+    r.setClearColor(prevColour, prevAlpha);
+    r.setViewport(prevViewport);
+    r.setScissor(prevScissor);
+    r.setScissorTest(prevScissorTest);
+  };
+  const px = new Uint8Array(w * h * 4), cam = new THREE.OrthographicCamera(-1, 1, 1, -1, 1, 400);
+  const plants: [THREE.BufferGeometry, number][] = [[geo.broad[0][0], 1], [geo.broad[0][1], 1], [geo.cone[0], 0.7], [geo.shrub[0], 0]];
+  try {
+    keep();
+    for (let k = 0; k < plants.length; k++) {
+      if (k) { giveBack(); yield; keep(); }
+      const [crown, trunk] = plants[k];
       const [fw, fh, fb] = k < 3 ? TX.SPRITE_FRAMES.tree : TX.SPRITE_FRAMES.shrub;
       scene.add(new THREE.Mesh(crown, leaf));
       if (trunk) { const t = new THREE.Mesh(geo.trunk, bark); t.scale.y = trunk; scene.add(t); }
@@ -455,13 +515,9 @@ function plantPictures(geo: VegetationKit["geo"], leaf: THREE.Material, bark: TH
         }
       }
       for (const m of scene.children.filter((o) => o instanceof THREE.Mesh)) scene.remove(m);
-    });
+    }
   } finally {
-    r.setRenderTarget(prevTarget);
-    r.setClearColor(prevColour, prevAlpha);
-    r.setViewport(prevViewport);
-    r.setScissor(prevScissor);
-    r.setScissorTest(prevScissorTest);
+    giveBack();
     target.dispose();
     facing.dispose();
     facingMat.dispose();

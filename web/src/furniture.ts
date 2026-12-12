@@ -9,6 +9,7 @@ import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js
 import { GLASS, glossy } from "./gloss";
 import { CAR_SHAPES, carShape, GOLF, GOLF_PAINT, isCoachMake, LAND_ROVER, LR_PAINT, parkedMake, XR3I, XR3I_PAINT } from "./makes";
 import { GameMap } from "./map";
+import { markGlass } from "./hd";
 import { Culler } from "./cull";
 import { LAMPS_FAR } from "./view";
 import { LIGHT_GLSL, SIGNAL_TIME, signalsOf } from "./signals";
@@ -1286,6 +1287,7 @@ function glassFill(g: CanvasRenderingContext2D, x: number, y: number, w: number,
   g.fillStyle = "rgba(255,255,255,0.07)";
   g.beginPath(); g.moveTo(x + w * 0.15, y + h); g.lineTo(x + w * 0.45, y + h); g.lineTo(x + w * 0.85, y); g.lineTo(x + w * 0.55, y); g.fill();
   g.restore();
+  markGlass(g, x, y, w, h);
 }
 /** A raised panel: lit along its top and left, in shadow along its bottom and right. */
 function panel(g: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, col: string) {

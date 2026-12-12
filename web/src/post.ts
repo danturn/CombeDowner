@@ -47,6 +47,7 @@ const RetroShader = {
       c = clamp(mix(vec3(l), c, 1.2), 0.0, 1.0);          // more saturated
       c = mix(c, c * c * (3.0 - 2.0 * c), 0.28);           // a little more contrast
       c *= vec3(1.02, 1.0, 0.97);                          // warm, sunny
+      if (grade > 1.5) { gl_FragColor = vec4(c, 1.0); return; }   // (the HD trial: the game's colours, without the coarse levels)
       float levels = 26.0;
       c = floor(c * levels + bayer4(px)) / levels;
       gl_FragColor = vec4(c, 1.0);
@@ -188,8 +189,7 @@ export class Post {
     (this.retro.material as THREE.ShaderMaterial).toneMapped = false;
     let fx = retro;
     try { fx &&= localStorage.getItem(FX_KEY) !== "0"; } catch { /* storage may be blocked */ }
-    if (HD) fx = false;
-    this.retro.uniforms.grade.value = fx ? 1 : 0;
+    this.retro.uniforms.grade.value = HD ? 2 : fx ? 1 : 0;
     this.edges = new ShaderPass(EdgeShader);
     this.edges.enabled = false;
     this.dof.enabled = false;
@@ -303,7 +303,7 @@ export class Post {
   }
 
   /** Whether the retro colour grade is on. */
-  get retroLook() { return this.retro.uniforms.grade.value > 0.5; }
+  get retroLook() { const g = this.retro.uniforms.grade.value; return g > 0.5 && g < 1.5; }
 
   setRetroLook(on: boolean) {
     this.retro.uniforms.grade.value = on ? 1 : 0;

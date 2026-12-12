@@ -12,6 +12,7 @@ import { Need, railNeed } from "./railbridge";
 import { breakable, holed } from "./gaps";
 import { type BarMat, BRIDGE_DECK, FACE_LIFT as STREET_LIFT, DECK_LIFT as LEVEL_LIFT, PARAPET_OVER, LEVEL_KINDS, facedDecks, Building, barrierHeight, barrierLook, barrierTop, gateShape, GameMap, Line, MapData, PATHS, Pond, RIM_HALF, RIM_UP, Road, bridgeKind, bridgeSpans, deckLift, deckSides, deckTop, roofMeshAt, roofSeams, roofsFit, spanFlags, isChurch } from "./map";
 import * as TX from "./textures";
+import { HD, denser, hdPart, laid, normalOf } from "./hd";
 import { LANCETS, churchGlass } from "./stainedglass";
 import { LAMP_GLASS, LAMP_GLOW, SHOPFRONT_LEAST, buildFurniture, buildShops, fitShopfront, stepsDetail } from "./furniture";
 import { setLatitude, sky as skyNow } from "./daylight";
@@ -530,6 +531,30 @@ function litWindows(mat: THREE.MeshLambertMaterial, kind: TX.WallKind) {
 /** One material for a kind of wall, windowed, plain and a church's alike (Geo.windowed marks which
  *  faces have which), so a square's walls of that kind are drawn in one go. A church's glass is in its
  *  own colours, not the wall's, and every pane of it lights up after dark. */
+/** The roofs, all in one material: drawn tiles, tinted per building. In the HD trial, photographs
+ *  instead, picked by the roof's tint: clay tiles where it's warm, slate where it's grey, and roofing
+ *  felt (the asphalt's photo) on the flat ones. */
+function roofMaterial(felt: THREE.Texture) {
+  const clay = TX.roofPhoto("clay"), slate = TX.roofPhoto("slate");
+  // (undersides of the eaves show from the street)
+  const mat = new THREE.MeshLambertMaterial({ map: clay ?? TX.roofTiles(), vertexColors: true, side: THREE.DoubleSide });
+  if (!clay || !slate) return mat;
+  const flat = (t: THREE.Texture) => normalOf(t) ?? t;
+  mat.onBeforeCompile = (shader) => {
+    Object.assign(shader.uniforms, { hdSlate: { value: slate }, hdSlateNor: { value: flat(slate) }, hdFelt: { value: felt }, hdFeltNor: { value: flat(felt) } });
+    shader.fragmentShader = "uniform sampler2D hdSlate, hdSlateNor, hdFelt, hdFeltNor;\n" + shader.fragmentShader.replace("#include <map_fragment>", `
+      float hdClay = smoothstep(0.08, 0.14, vColor.r - vColor.b);
+      vec3 hdUp = normalize(cross(dFdx(vHdWorld), dFdy(vHdWorld)));
+      float hdFlat = smoothstep(0.97, 0.99, abs(hdUp.y));
+      vec4 roofTex = mix(mix(texture2D(hdSlate, vMapUv), texture2D(map, vMapUv), hdClay), texture2D(hdFelt, vMapUv), hdFlat);
+      diffuseColor *= roofTex;
+      #define HD_TEX roofTex
+      #define HD_NOR (mix(mix(texture2D(hdSlateNor, vMapUv), texture2D(normalMap, vMapUv), hdClay), texture2D(hdFeltNor, vMapUv), hdFlat).xyz * 2.0 - 1.0)`);
+  };
+  mat.customProgramCacheKey = () => "hdRoofs";
+  return mat;
+}
+
 function anyWalls(kind: TX.WallKind) {
   const mat = litWindows(new THREE.MeshLambertMaterial({ map: TX.wall(kind, true), vertexColors: true }), kind);
   const plainMap = TX.wall(kind, false), lit = mat.onBeforeCompile;
@@ -562,12 +587,12 @@ function anyWalls(kind: TX.WallKind) {
       }
       float surround = smoothstep(0.2, 0.45, glass.a), glassA = smoothstep(0.6, 0.85, glass.a);
       wallTex.rgb = mix(wallTex.rgb, glass.rgb, surround);
-      diffuseColor *= wallTex;`)
+      diffuseColor *= wallTex;${HD ? `\n      #define HD_TEX vec4(wallTex.rgb, mix(wallTex.a, 1.0, surround))\n      #define HD_PANE_ROWS ${kind === "stone" ? "8.0" : "4.0"}` : ""}`)
       .replace("#include <color_fragment>", "#include <color_fragment>\n      diffuseColor.rgb = mix(diffuseColor.rgb, glass.rgb, glassA);")
       .replace("totalEmissiveRadiance *= step(", "totalEmissiveRadiance *= isWin * step(")
       .replace("#include <lights_fragment_begin>", "totalEmissiveRadiance += glassA * emissive * glass.rgb * vec3(1.3, 1.1, 0.85);\n#include <lights_fragment_begin>");
   };
-  mat.customProgramCacheKey = () => "anyWalls";
+  mat.customProgramCacheKey = () => (HD ? `anyWalls${kind}` : "anyWalls");
   return lampLit(mat);
 }
 
@@ -1280,7 +1305,7 @@ function* worldGen(map: GameMap, lent: Shared | null, into?: THREE.Group): Gener
     mouth.b.push(new THREE.Vector4(m.z - map.z0 - 0.2, -m.crown, m.hw, m.deep));
   }
   const ownTerr = !S.terrMat || mouth.a.length > 0 || !!works;
-  const terrMat: THREE.MeshLambertMaterial = ownTerr ? new THREE.MeshLambertMaterial({ vertexColors: true, map: groundTex }) : S.terrMat;
+  const terrMat: THREE.MeshLambertMaterial = ownTerr ? new THREE.MeshLambertMaterial({ vertexColors: true, map: S.lawnTex ??= TX.lawn() ?? groundTex }) : S.terrMat;
   // a soft light-and-dark mottle across tens of metres, so the ground detail doesn't look tiled
   const mottle = S.mottle ??= { value: TX.mottle() };
   const wildTex = S.wildTex ??= { value: TX.wildDetail() };
@@ -1302,7 +1327,7 @@ function* worldGen(map: GameMap, lent: Shared | null, into?: THREE.Group): Gener
       }
       diffuseColor *= sampledDiffuseColor;
       float mt = texture2D(mottle, vMapUv * 0.061).r * 0.6 + texture2D(mottle, vMapUv * 0.23 + 0.37).r * 0.4;
-      diffuseColor.rgb *= 0.78 + 0.44 * mt;`);
+      diffuseColor.rgb *= 0.78 + 0.44 * mt;${hdPart("grain") ? "\n      diffuseColor.rgb *= mix(vec3(1.0), hdLawn(vHdWorld), (1.0 - min(ws, 1.0)) * smoothstep(0.02, 0.08, vColor.g - max(vColor.r, vColor.b)));" : ""}`);
     if (works) {
       shader.vertexShader = "attribute float cut;\nvarying float vCut;\n" + shader.vertexShader.replace("#include <begin_vertex>", `#include <begin_vertex>
       vCut = cut;`);
@@ -1700,10 +1725,10 @@ function* worldGen(map: GameMap, lent: Shared | null, into?: THREE.Group): Gener
   };
   const half = (r: { c: string; w?: number }) => width(r) / 2;
   const roadMats: Record<string, THREE.Material> = S.roadMats ??= {
-    path: flatMat("#a59577", 1, groundTex), service: flatMat("#55575b", 2, asphalt), road: flatMat("#4f5155", 3, asphalt),
-    pave: flatMat("#a29f97", 2, asphalt),
+    path: flatMat("#a59577", 1, S.gravelTex ??= TX.gravel() ?? groundTex), service: flatMat("#55575b", 2, asphalt), road: flatMat("#4f5155", 3, asphalt),
+    pave: flatMat("#a29f97", 2, TX.paving() ?? asphalt),
     // paths the map says are worn grass, bare earth or gravel
-    grass: flatMat("#b3ad78", 1, groundTex), dirt: flatMat("#86684a", 1, groundTex), gravel: flatMat("#b9b2a2", 1, groundTex),
+    grass: flatMat("#b3ad78", 1, groundTex), dirt: flatMat("#86684a", 1, S.gravelTex), gravel: flatMat("#b9b2a2", 1, S.gravelTex),
     // the railway's bed, with the sheet: its ballast's colour (railway.ts), just under its top
     ballast: flatMat("#7b746a", 0),
   };
@@ -3064,14 +3089,22 @@ function* worldGen(map: GameMap, lent: Shared | null, into?: THREE.Group): Gener
     const id = `kinds:${key}:${kinds.length}`;
     if (S[id]) return S[id];
     const mat = kinds[0].clone(), cols = kinds.map((m) => m.color.clone());
+    // (in the HD trial some kinds have a photograph and others the drawing: grass paths aren't gravel)
+    const alt = kinds.find((m) => m.map !== mat.map)?.map, onAlt = kinds.map((m) => +(!!alt && m.map === alt));
     mat.onBeforeCompile = (sh) => {
       sh.uniforms.kindCol = { value: cols };
       sh.vertexShader = sh.vertexShader.replace("#include <common>", "#include <common>\nattribute float kind;\nvarying float vKind;")
         .replace("#include <uv_vertex>", "#include <uv_vertex>\nvKind = kind;");
       sh.fragmentShader = sh.fragmentShader.replace("#include <common>", `#include <common>\nuniform vec3 kindCol[${cols.length}];\nvarying float vKind;`)
         .replace("vec4 diffuseColor = vec4( diffuse, opacity );", "vec4 diffuseColor = vec4( kindCol[int(vKind + 0.5)], opacity );");
+      if (!alt) return;
+      Object.assign(sh.uniforms, { kindAlt: { value: alt }, kindOnAlt: { value: onAlt } });
+      sh.fragmentShader = sh.fragmentShader.replace("#include <common>", `#include <common>\nuniform sampler2D kindAlt;\nuniform float kindOnAlt[${cols.length}];`)
+        .replace("#include <map_fragment>", `vec4 kindTex = mix( texture2D( map, vMapUv ), texture2D( kindAlt, vMapUv ), kindOnAlt[int(vKind + 0.5)] );
+      diffuseColor *= kindTex;
+      #define HD_TEX kindTex`);
     };
-    mat.customProgramCacheKey = () => id;
+    mat.customProgramCacheKey = () => (alt ? `${id}:alt` : id);
     return (S[id] = mat);
   };
   const steelMat: THREE.Material = S.steelMat ??= lampLit(new THREE.MeshLambertMaterial({ vertexColors: true }));
@@ -3086,7 +3119,7 @@ function* worldGen(map: GameMap, lent: Shared | null, into?: THREE.Group): Gener
     const faced = !!sf && SURFACES;
     decksFaced = faced && facedDecks(sf);
     onFace = () => null;
-    if (faced) yield* surfaceFaces(sf!, geo);
+    if (faced) yield* surfaceFaces(sf!, geo, rd);
     const spans = own ? joinSpans(rd.filter(own)) : [];
     // (where the faces cover a bridge off its deck, its strip is only the deck, so what meets it on the
     // ground joins its faces rather than a strip laid over and beside them: sp 1 says so of paths'
@@ -3528,7 +3561,44 @@ function* worldGen(map: GameMap, lent: Shared | null, into?: THREE.Group): Gener
       if (caps.some((c) => Math.hypot(c.ax - mx, c.ay - my) < 15 || Math.hypot(c.bx - mx, c.by - my) < 15)) abutting.add(`${ia},${ib}`);
     }
   }
-  function* surfaceFaces(sf: NonNullable<MapData["sf"]>, geo: Record<"service" | "road" | "pave" | "path" | "front" | "drive" | "bridge" | "steel" | "grass" | "dirt" | "gravel" | "bed", Geo>) {
+  /** Paving slabs laid square to the kerb (only the HD trial's photo of flags shows which way they
+   *  run): a pavement triangle's texture follows the nearest street's centre line, measured along
+   *  it and out from its kerb, so the joints carry on from one stretch to the next and each row of
+   *  slabs starts at the kerb. Where a street bends, or two meet at a corner, the slabs change
+   *  direction at a triangle's edge. */
+  function kerbFrame(rd: Road[]) {
+    const segs: { ax: number; ay: number; ux: number; uy: number; len: number; s0: number; half: number }[] = [];
+    const cells = new Map<number, number[]>(), key = (i: number, j: number) => (i + 5000) * 10000 + j + 5000;
+    for (const r of rd) {
+      if (!(KERBED.has(r.c) && pv(r) > 0) && r.c !== "pedestrian") continue;
+      const h = r.c === "pedestrian" ? 0 : half(r), reach = half(r) + pv(r) + 2;
+      let s0 = 0;
+      for (let k = 0; k + 1 < r.p.length; k++) {
+        const a = r.p[k], b = r.p[k + 1], len = Math.hypot(b[0] - a[0], b[1] - a[1]);
+        if (len < 1e-3) continue;
+        const n = segs.push({ ax: a[0], ay: a[1], ux: (b[0] - a[0]) / len, uy: (b[1] - a[1]) / len, len, s0, half: h }) - 1;
+        for (let i = Math.floor((Math.min(a[0], b[0]) - reach) / 10); i <= Math.floor((Math.max(a[0], b[0]) + reach) / 10); i++)
+          for (let j = Math.floor((Math.min(a[1], b[1]) - reach) / 10); j <= Math.floor((Math.max(a[1], b[1]) + reach) / 10); j++)
+            (cells.get(key(i, j)) ?? cells.set(key(i, j), []).get(key(i, j))!).push(n);
+        s0 += len;
+      }
+    }
+    return (x: number, y: number) => {
+      let best = Infinity, s: (typeof segs)[number] | null = null;
+      for (const n of cells.get(key(Math.floor(x / 10), Math.floor(y / 10))) ?? []) {
+        const q = segs[n], t = Math.min(q.len, Math.max(0, (x - q.ax) * q.ux + (y - q.ay) * q.uy));
+        const d = Math.hypot(x - q.ax - q.ux * t, y - q.ay - q.uy * t);
+        if (d < best) { best = d; s = q; }
+      }
+      if (!s) return null;
+      const f = s;
+      return (p: number[]) => {
+        const dx = p[0] - f.ax, dy = -p[2] - f.ay;
+        return [(f.s0 + dx * f.ux + dy * f.uy) / 4, (Math.abs(dx * f.uy - dy * f.ux) - f.half) / 4];
+      };
+    };
+  }
+  function* surfaceFaces(sf: NonNullable<MapData["sf"]>, geo: Record<"service" | "road" | "pave" | "path" | "front" | "drive" | "bridge" | "steel" | "grass" | "dirt" | "gravel" | "bed", Geo>, rd: Road[] = []) {
     const V = sf.v, white = [1, 1, 1], up = [0, 1, 0];
     const LIFT: Record<string, number> = { road: 0.07, service: 0.07, pave: 0.17, path: 0.04, front: 0.04, drive: 0.04, grass: 0.04, dirt: 0.04, gravel: 0.04, bed: 0 };
     const onGround = (k: string) => LIFT[k] === 0.04 && !levelPaths;
@@ -3569,13 +3639,14 @@ function* worldGen(map: GameMap, lent: Shared | null, into?: THREE.Group): Gener
       for (let k = 0; k < fan.length; k++) { const p = fan[k], q = fan[(k + 1) % fan.length]; facingTri(g, hub, p, q, up, uv(hub), uv(p), uv(q), white); }
     };
     const laid = groundTris();
+    const slabs = hdPart("photo") ? kerbFrame(rd) : null;
     for (const kind of ["road", "service", "pave", "path", "front", "drive", "grass", "dirt", "gravel"] as const) {
       const T = sf[kind] ?? [], g = geo[kind];
       for (let k = 0; k + 2 < T.length; k += 3) {
         if (k % 1200 === 1197) yield;
         const a = at(T[k], kind), b = at(T[k + 1], kind), c = at(T[k + 2], kind), ua = [a[0] / 4, a[2] / 4], ub = [b[0] / 4, b[2] / 4], uc = [c[0] / 4, c[2] / 4];
         if (onGround(kind)) laid.add(g, a, b, c, ua, ub, uc, LIFT[kind]);
-        else sheetTri(g, [T[k], T[k + 1], T[k + 2]], [a, b, c], (q) => [q[0] / 4, q[2] / 4]);
+        else sheetTri(g, [T[k], T[k + 1], T[k + 2]], [a, b, c], (kind === "pave" && slabs?.((a[0] + b[0] + c[0]) / 3, -(a[2] + b[2] + c[2]) / 3)) || ((q) => [q[0] / 4, q[2] / 4]));
       }
     }
     yield* laid.flush();
@@ -4361,7 +4432,7 @@ function* worldGen(map: GameMap, lent: Shared | null, into?: THREE.Group): Gener
     const kind = sfc === "s" ? "stone" : sfc === "r" || sfc === "c" ? "render" : sfc === "y" ? "stock" : "brick";
     wallMats[sfc] = anyWalls(kind);
   }
-  wallMats.roof ??= new THREE.MeshLambertMaterial({ map: TX.roofTiles(), vertexColors: true, side: THREE.DoubleSide });  // undersides of the eaves show from the street
+  wallMats.roof ??= roofMaterial(asphalt);
   for (const c of chunks.values()) {
     for (const [key, g] of buildingModels(c)) {
       const m = new THREE.Mesh(g, wallMats[key]);
@@ -4491,10 +4562,12 @@ function* worldGen(map: GameMap, lent: Shared | null, into?: THREE.Group): Gener
       iron ? [0.16, 0.17, 0.18] : [0.5, 0.38, 0.26]);
   }
   const barMats: Record<BarMat, THREE.Material> = S.barMats ??= {
-    stone: new THREE.MeshLambertMaterial({ map: TX.wall("stone", false), vertexColors: true }),
-    brick: new THREE.MeshLambertMaterial({ map: TX.wall("brick", false), vertexColors: true }),
-    render: new THREE.MeshLambertMaterial({ map: TX.wall("render", false), vertexColors: true }),
-    leaf: new THREE.MeshLambertMaterial({ map: TX.leaves(), vertexColors: true }),
+    // (laid over the world in the HD trial, where a gate's pillars would stretch a photograph)
+    stone: new THREE.MeshLambertMaterial({ map: laid(TX.rubble() ?? TX.wall("stone", false), 2), vertexColors: true }),
+    brick: new THREE.MeshLambertMaterial({ map: laid(TX.wall("brick", false), 2), vertexColors: true }),
+    render: new THREE.MeshLambertMaterial({ map: laid(TX.wall("render", false), 2), vertexColors: true }),
+    // (a hedge's privet or beech leaves are half the size of a tree's)
+    leaf: new THREE.MeshLambertMaterial({ map: hdPart("photo") ? denser(TX.leaves(), 2) : TX.leaves(), vertexColors: true }),
     wood: new THREE.MeshLambertMaterial({ map: TX.boards(), vertexColors: true, side: THREE.DoubleSide }),
     iron: new THREE.MeshLambertMaterial({ map: TX.railings(), vertexColors: true, alphaTest: 0.5, side: THREE.DoubleSide }),
     steel: new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide }),

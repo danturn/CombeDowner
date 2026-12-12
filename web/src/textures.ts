@@ -1,6 +1,6 @@
 // Procedural canvas textures, so the game ships no image files.
 import * as THREE from "three";
-import { hdPart } from "./hd";
+import { BAKE, hdPart, leafMass, markGlass, meanOf, photo, type PhotoOpts } from "./hd";
 
 export function canvas(w: number, h: number): [HTMLCanvasElement, CanvasRenderingContext2D] {
   const c = document.createElement("canvas");
@@ -150,7 +150,8 @@ export function wall(kind: WallKind, withWindow: boolean): THREE.CanvasTexture {
   const r = rng(kind === "stone" ? 7 : kind === "brick" ? 17 : kind === "stock" ? 37 : 27);
   if (kind === "stone") stone(g, 256, 256, r); else if (kind === "brick") brick(g, 256, 256, r);
   else if (kind === "stock") stock(g, 256, 256, r); else render(g, 256, 256, r);
-  if (withWindow) {
+  const deep = hdPart("glass");
+  const sash = (g: CanvasRenderingContext2D) => {
     const wx = 82, wy = 58, ww = 92, wh = 128;
     if (kind === "stock") {
       redArch(g, wx - 8, wy - 16, ww + 16, 16);
@@ -159,18 +160,72 @@ export function wall(kind: WallKind, withWindow: boolean): THREE.CanvasTexture {
     } else {
       g.fillStyle = kind === "brick" ? "#b9b2a6" : "#d9cdb0"; g.fillRect(wx - 8, wy - 12, ww + 16, 12);   // lintel
     }
+    // (just under the lintel or the arch, which stay in sight)
+    const head = wy - 4;
+    if (deep) {
+      // the reveal: the opening's sides and head, in the wall's own stone seen in shade
+      g.fillStyle = "rgba(60,48,32,0.55)"; g.fillRect(wx - 11, head, ww + 22, wy + wh + 2 - head);
+    }
     g.fillStyle = "#e6e0d2"; g.fillRect(wx - 4, wy - 2, ww + 8, wh + 4);
     const glass = g.createLinearGradient(wx, wy, wx + ww, wy + wh);
-    glass.addColorStop(0, "#3d4c5a"); glass.addColorStop(0.55, "#22303c"); glass.addColorStop(1, "#4d6070");
+    if (deep) { glass.addColorStop(0, "#26313b"); glass.addColorStop(0.55, "#141c24"); glass.addColorStop(1, "#2c3a46"); }
+    else { glass.addColorStop(0, "#3d4c5a"); glass.addColorStop(0.55, "#22303c"); glass.addColorStop(1, "#4d6070"); }
     g.fillStyle = glass; g.fillRect(wx, wy, ww, wh);
     g.fillStyle = "#ece8de";
     g.fillRect(wx, wy + wh / 2 - 3, ww, 6);
     g.fillRect(wx + ww / 2 - 2, wy, 4, wh);
     if (kind === "stone") for (const f of [0.25, 0.75]) g.fillRect(wx, wy + wh * f - 1.5, ww, 3);   // Georgian glazing bars
-    g.fillStyle = kind === "brick" ? "#c4bdb1" : kind === "stock" ? "#e2ddd2" : "#d4c7a8"; g.fillRect(wx - 10, wy + wh + 2, ww + 20, 9);   // sill
-  }
-  return pixelTex(c, 128, 128, 24, 71);
+    const sill = kind === "brick" ? "#c4bdb1" : kind === "stock" ? "#e2ddd2" : "#d4c7a8";
+    g.fillStyle = sill; g.fillRect(wx - 10, wy + wh + 2, ww + 20, 9);
+    if (!deep) return;
+    // the sash set back in the wall: the head and one side throw a shadow across it, the sill's
+    // top catches the light and it throws a shadow on the wall below; the panes are marked last,
+    // as glass, keeping the shadow drawn on them
+    const fade = (x0: number, y0: number, x1: number, y1: number, a: number) => {
+      const s = g.createLinearGradient(x0, y0, x1, y1);
+      s.addColorStop(0, `rgba(20,14,8,${a})`); s.addColorStop(1, "rgba(20,14,8,0)");
+      return s;
+    };
+    g.fillStyle = fade(0, head, 0, wy + 22, 0.7); g.fillRect(wx - 11, head, ww + 22, wy + 22 - head);
+    g.fillStyle = fade(wx - 11, 0, wx + 12, 0, 0.6); g.fillRect(wx - 11, head, 23, wy + wh + 2 - head);
+    g.fillStyle = "rgba(20,14,8,0.5)"; g.fillRect(wx - 11, head - 1, ww + 22, 1.5);
+    g.fillStyle = "rgba(255,250,236,0.55)"; g.fillRect(wx - 10, wy + wh + 2, ww + 20, 2.5);
+    g.fillStyle = "rgba(255,250,236,0.4)"; g.fillRect(wx + ww + 5, wy - 6, 6, wh + 8);
+    g.fillStyle = fade(0, wy + wh + 11, 0, wy + wh + 19, 0.4); g.fillRect(wx - 10, wy + wh + 11, ww + 20, 8);
+    const bars = kind === "stone" ? [0, 0.25, 0.5, 0.75, 1] : [0, 0.5, 1];
+    for (let i = 0; i + 1 < bars.length; i++) {
+      const y0 = wy + wh * bars[i] + (i ? (bars[i] === 0.5 ? 3 : 1.5) : 0), y1 = wy + wh * bars[i + 1] - (i + 2 < bars.length ? (bars[i + 1] === 0.5 ? 3 : 1.5) : 0);
+      markGlass(g, wx, y0, ww / 2 - 2, y1 - y0);
+      markGlass(g, wx + ww / 2 + 2, y0, ww / 2 - 2, y1 - y0);
+    }
+  };
+  const plain = BAKE ? meanOf(c) : null;
+  if (withWindow) sash(g);
+  const t = pixelTex(c, 128, 128, 24, 71);
+  return photo(t, WALL_PHOTOS[kind][0], { mean: () => plain!, ...WALL_PHOTOS[kind][1], over: withWindow ? (g, k) => { g.scale(k, k); sash(g); } : undefined });
 }
+
+/** The set pieces' Bath stone in the HD trial (null otherwise, when it's wall()'s): the houses'
+ *  photograph with its joints and stones drawn bolder, as the set pieces' darker stone and plainer
+ *  faces lose them otherwise. */
+export function landmarkStone(): THREE.CanvasTexture | null {
+  if (!hdPart("photo")) return null;
+  const [c, g] = canvas(256, 256);
+  stone(g, 256, 256, rng(7));
+  const t = pixelTex(c, 128, 128, 24, 71);
+  return photo(t, WALL_PHOTOS.stone[0], { mean: () => meanOf(c), ...WALL_PHOTOS.stone[1], joints: 0.9, detail: 1.35, file: "sandstone_blocks_08_bold" });
+}
+
+// Each kind of wall's photograph, and how it's laid over a bay. The stone takes two photos to a bay,
+// so the ashlar courses come out about 34 cm, as the drawing's do; the bricks about 7.5 cm, as
+// real ones are. Brick and render are tinted per building, so they keep little of the photo's own
+// colour; London stock is drawn in its own colours, so it keeps all of it.
+const WALL_PHOTOS: Record<WallKind, [string, Omit<PhotoOpts, "mean">]> = {
+  stone: ["sandstone_blocks_08", { tiles: 2, size: 2048, relief: 3, joints: 0.7 }],
+  brick: ["red_brick", { tiles: 2, size: 2048, chroma: 0.3, detail: 1.4, relief: 2, joints: 0.6 }],
+  stock: ["yellow_brick", { tiles: 2, size: 2048, chroma: 0.8, relief: 2, joints: 0.3 }],
+  render: ["white_stucco_02", { tiles: 2, size: 2048, chroma: 0, detail: 0.6, relief: 0.8 }],
+};
 
 /** The light from wall()'s window after dark: the glass glowing warm, the frame and glazing bars
  *  black. Used as the walls' glow map (world.ts lights some windows and not others). */
@@ -190,6 +245,23 @@ export function windowGlow(kind: WallKind): THREE.CanvasTexture {
 
 /** Roof tiles in rows, near white for tinting. u covers 2 m, v covers 2 m. */
 export function roofTiles(): THREE.CanvasTexture {
+  return pixelTex(roofDrawing(), 96, 96, 18, 73);
+}
+
+/** A roof's photograph in the HD trial (null otherwise): clay tiles or Welsh slate, matched to
+ *  roofTiles()'s drawing so the roofs' tints still colour them, and laid over 4 m rather than 2 so
+ *  the courses run along the eaves at their true size, about 25 cm. */
+export function roofPhoto(kind: "clay" | "slate"): THREE.CanvasTexture | null {
+  if (!hdPart("photo")) return null;
+  const c = roofDrawing(), t = tex(c);
+  t.anisotropy = 16;
+  t.repeat.set(0.5, 0.5);
+  return kind === "clay"
+    ? photo(t, "clay_roof_tiles_03", { mean: () => meanOf(c), tiles: 2, chroma: 0.3, relief: 2, joints: 0.5 })
+    : photo(t, "roof_slates_03", { mean: () => meanOf(c), chroma: 0.2, detail: 1.2, relief: 2, joints: 0.5 });
+}
+
+function roofDrawing() {
   const [c, g] = canvas(256, 256);
   const r = rng(3);
   g.fillStyle = "#b9b9b9"; g.fillRect(0, 0, 256, 256);
@@ -206,7 +278,7 @@ export function roofTiles(): THREE.CanvasTexture {
       g.fillRect(x + 1, row * rh + rh - 5, 24, 3);
     }
   }
-  return pixelTex(c, 96, 96, 18, 73);
+  return c;
 }
 
 /** Tufty detail multiplied over the ground colours (also gravel on the paths). */
@@ -333,7 +405,52 @@ export function asphalt(): THREE.CanvasTexture {
     g.fillStyle = `rgb(${l},${l},${l})`;
     g.fillRect(r() * 128, r() * 128, 1 + r(), 1 + r());
   }
-  return pixelTex(c, 128, 128, 14, 77);
+  const t = pixelTex(c, 128, 128, 14, 77);
+  // (a street's texture repeats every 4 m: two photos of about 2 m each)
+  return hdPart("photo") ? photo(t, "asphalt_01", { mean: () => meanOf(c), tiles: 2, chroma: 0.4, detail: 2, burn: 0.1, relief: 1.5 }) : t;
+}
+
+/** Pavement flags, in the HD trial only (null otherwise, when pavements share asphalt()): slabs of
+ *  about half a metre, near white like asphalt() so the pavement's own colour tints them. */
+export function paving(): THREE.CanvasTexture | null {
+  if (!hdPart("photo")) return null;
+  const [c, g] = canvas(64, 64);
+  g.fillStyle = "#d8d8d8"; g.fillRect(0, 0, 64, 64);
+  const t = tex(c);
+  t.repeat.set(4 / SLABS_SPAN, 4 / SLABS_SPAN);
+  return photo(t, "grey_tiles", { mean: () => meanOf(c), chroma: 0.3, relief: 1.5, joints: 0.5, lay: laySlabs });
+}
+
+// Flags of 90 cm along the kerb by 60 cm out from it, each row set off by half a slab from the
+// next, over 3.6 m each way (the pavement's texture is laid in 4 m, so it's drawn a little smaller).
+const SLABS_SPAN = 3.6, SLAB_ROWS = 6, SLABS_ALONG = 4;
+/** Cuts the photo's square flags out one by one and lays each, a little stretched, as a flag of
+ *  that size; the same draw for its normal and height maps, so the joints line up. */
+function laySlabs(g: CanvasRenderingContext2D, img: CanvasImageSource & { width: number; height: number }, N: number) {
+  const cw = img.width / 4, ch = img.height / 4, rh = N / SLAB_ROWS, sw = N / SLABS_ALONG, r = rng(11);
+  for (let row = 0; row < SLAB_ROWS; row++) for (let k = 0; k < SLABS_ALONG; k++) {
+    const cell = Math.floor(r() * 16), x = k * sw + (row % 2) * sw / 2;
+    for (const ox of [0, -N]) g.drawImage(img, (cell % 4) * cw, Math.floor(cell / 4) * ch, cw, ch, x + ox, row * rh, sw, rh);
+  }
+}
+
+/** Grass for the ground, in the HD trial only (null otherwise): a photo's light and dark, with a
+ *  little of its own colour, over the ground's colours as groundDetail() is. */
+export function lawn(): THREE.CanvasTexture | null {
+  if (!hdPart("photo")) return null;
+  const t = groundDetail();
+  // (a shade lighter than the drawing: the photo's relief takes some light off it in the sun)
+  const mean = () => meanOf(t.image as HTMLCanvasElement).map((v) => v * 1.15) as [number, number, number];
+  return photo(t, "leafy_grass", { mean, tiles: 3, chroma: 0.3, detail: 2.1, burn: 0.03, size: 2048, relief: 1.4 });
+}
+
+/** Gravel and beaten earth for paths, in the HD trial only (null otherwise, when they share
+ *  groundDetail()): stones of about the size they are, over the paths' own colours. */
+export function gravel(): THREE.CanvasTexture | null {
+  if (!hdPart("photo")) return null;
+  const t = groundDetail();
+  // (a path's texture repeats every 4 m: two photos of 2 m each)
+  return photo(t, "gravel_road", { mean: () => meanOf(t.image as HTMLCanvasElement), tiles: 2, chroma: 0.35, detail: 1.3, relief: 1.6, joints: 0.3 });
 }
 
 /** Bark in deep vertical furrows, near white for tinting. */
@@ -352,7 +469,8 @@ export function bark(): THREE.CanvasTexture {
     g.fillStyle = `rgba(40,30,20,${0.2 + r() * 0.3})`;
     g.fillRect(r() * 64, r() * 128, 3 + r() * 8, 1 + r() * 2);
   }
-  return pixelTex(c, 32, 64, 12, 79);
+  const t = pixelTex(c, 32, 64, 12, 79);
+  return hdPart("photo") ? photo(t, "bark_brown_02", { mean: () => meanOf(c), chroma: 0.5, detail: 1.2, relief: 1.6, size: 512 }) : t;
 }
 
 /** Label sprite texture for a player's name. */
@@ -403,16 +521,32 @@ export function boards(): THREE.CanvasTexture {
   }
   g.fillStyle = "rgba(60,40,20,0.3)";
   g.fillRect(0, 20, 128, 3);
-  return pixelTex(c, 64, 64, 16, 81);
+  const t = pixelTex(c, 64, 64, 16, 81);
+  // (one photo to the texture's 2 m: boards about 15 cm wide)
+  return hdPart("photo") ? photo(t, "weathered_planks", { mean: () => meanOf(c), chroma: 0.6, detail: 1.1, relief: 1.6, joints: 0.4 }) : t;
+}
+
+/** Garden and boundary walls of rubble stone in the HD trial (null otherwise, when they're the
+ *  houses' ashlar), matched to the ashlar's drawing so the walls' tints still colour them. */
+export function rubble(): THREE.CanvasTexture | null {
+  if (!hdPart("photo")) return null;
+  const [c, g] = canvas(256, 256);
+  stone(g, 256, 256, rng(7));
+  return photo(tex(c), "stone_wall", { mean: () => meanOf(c), chroma: 0.5, relief: 2.5, joints: 0.5, norSize: 512 });
 }
 
 /** Leafy hedge and woodland canopy surface: pixel-art leaves, lit from above. */
+let leavesHd: THREE.CanvasTexture | undefined;
 export function leaves(): THREE.CanvasTexture {
+  // (in the HD trial, laid once from the photo and shared, as that takes a while)
+  if (hdPart("photo") && leavesHd) return leavesHd;
   const [c, g] = canvas(128, 128);
   const r = rng(23);
   g.fillStyle = "#56693f"; g.fillRect(0, 0, 128, 128);
   leafCluster(g, 128, 2200, r);
-  return pixelTex(c, 64, 64, 18, 83);
+  const t = leafMass(pixelTex(c, 64, 64, 18, 83), true);
+  if (hdPart("photo")) leavesHd = t;
+  return t;
 }
 
 /** Lots of little leaves, each with a lit top and a shaded underside; wraps at the edges. */
@@ -444,7 +578,7 @@ export function foliage(): THREE.CanvasTexture {
     }
   }
   leafCluster(g, S, 520, r);
-  return pixelTex(c, 64, 64, 18, 85, true);
+  return leafMass(pixelTex(c, 64, 64, 18, 85, true), false);
 }
 
 /** Iron railings: bars with transparent gaps (used with alphaTest). u covers 2 m, v covers 2 m. */

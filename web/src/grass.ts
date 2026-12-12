@@ -11,6 +11,11 @@ import * as THREE from "three";
 import { boreHalf, type MapData } from "./map";
 import { region } from "./region";
 import { GRASS } from "./view";
+import { hdPart, meanOf } from "./hd";
+import { groundDetail } from "./textures";
+
+// In the HD trial the blades are finer and take the lawn photo's own colour, darker at the root.
+const FINE = hdPart("photo");
 
 function hash2(i: number, j: number, k: number) {
   let x = Math.imul(i ^ 0x9e3779b9, 0x85ebca6b) ^ Math.imul(j + 0x632be5ab, 0xc2b2ae35) ^ Math.imul(k + 0x1b873593, 0x27d4eb2f);
@@ -29,14 +34,14 @@ function bladeParts(pos: number[], col: number[], nor: number[], part: number[])
   for (let b = 0; b < BLADES; b++) {
     const a = (b / BLADES) * Math.PI * 2 + hash2(b, 1, 2) * 0.8, d = 0.03 + hash2(b, 3, 4) * 0.13;
     const bx = Math.cos(a) * d, bz = Math.sin(a) * d;
-    const h = 0.6 + hash2(b, 5, 6) * 0.45, w = 0.03 + hash2(b, 7, 8) * 0.02, lean = 0.06 + hash2(b, 9, 10) * 0.18;
+    const h = 0.6 + hash2(b, 5, 6) * 0.45, w = (0.03 + hash2(b, 7, 8) * 0.02) * (FINE ? 0.75 : 1), lean = 0.06 + hash2(b, 9, 10) * 0.18;
     const fa = a + (hash2(b, 11, 12) - 0.5) * 2;   // the way the blade faces
     const px = -Math.sin(fa) * w, pz = Math.cos(fa) * w;
     const lx = Math.cos(a) * lean, lz = Math.sin(a) * lean;
     // root, middle and tip, the blade bending further out as it rises
     const P = (t: number, side: number) => [bx + lx * t * t + px * side * (1 - t), h * t, bz + lz * t * t + pz * side * (1 - t)];
     const r0l = P(0, -1), r0r = P(0, 1), m1l = P(0.55, -1), m1r = P(0.55, 1), tip = P(1, 0);
-    const shadeR = 0.68, shadeM = 0.9, shadeT = 1.15;
+    const [shadeR, shadeM, shadeT] = FINE ? [0.3, 1.0, 1.8] : [0.68, 0.9, 1.15];
     pos.push(...r0l, ...r0r, ...m1r, ...r0l, ...m1r, ...m1l, ...m1l, ...m1r, ...tip);
     col.push(shadeR, shadeR, shadeR, shadeR, shadeR, shadeR, shadeM, shadeM, shadeM,
       shadeR, shadeR, shadeR, shadeM, shadeM, shadeM, shadeM, shadeM, shadeM,
@@ -255,6 +260,8 @@ export function* buildGrass(scene: THREE.Object3D, D: MapData, groundAt: (x: num
   const glsl = (c: THREE.Color) => `vec3(${c.r.toFixed(3)}, ${c.g.toFixed(3)}, ${c.b.toFixed(3)})`;
   const shapes = { grass: tuftGeo(true, false), bush: tuftGeo(false, true), both: tuftGeo(true, true) };
   const mat = new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide });
+  // (the ground's colour is the palette's times the lawn photo, about this; the 1.15 as textures.ts lawn())
+  const lawnShade = FINE ? meanOf(groundDetail().image as HTMLCanvasElement).reduce((a, b) => a + b) / 3 * 1.15 : 1;
   const uPlayer = { value: new THREE.Vector3() };
   const uFade = { value: new THREE.Vector2() };   // where the tufts start to shrink away, and where they're gone
   // the flowers' colours are written into the shader, so two maps' palettes mustn't share one program
@@ -286,6 +293,11 @@ export function* buildGrass(scene: THREE.Object3D, D: MapData, groundAt: (x: num
         float ph = uTime * 1.7 + iPos.x * 0.35 + iPos.z * 0.27;
         transformed.x += own * bend * (0.12 * sin(ph) + 0.05 * sin(ph * 2.9 + iPos.z));
         transformed.z += own * bend * (0.08 * cos(ph * 0.7) + 0.04 * sin(ph * 3.3 + iPos.x));`);
+    // a blade seen from behind is lit as from in front, as the ground under it is, not as if facing
+    // down into it (which drew it black); and it takes the lawn's patches of colour
+    if (FINE) shader.fragmentShader = shader.fragmentShader
+      .replace("#include <normal_fragment_begin>", "#include <normal_fragment_begin>\n  #ifdef DOUBLE_SIDED\n  normal *= faceDirection;\n  #endif")
+      .replace("#include <color_fragment>", `#include <color_fragment>${hdPart("grain") ? "\n  diffuseColor.rgb *= hdLawn(vHdWorld);" : ""}`);
   };
 
   const CAP = Math.ceil((CELL / STEP) ** 2);
@@ -321,7 +333,7 @@ export function* buildGrass(scene: THREE.Object3D, D: MapData, groundAt: (x: num
       m4.compose(ps.set(x, groundAt(x, z) - (isBush ? 0.06 : 0.02), z), q, sc.set(wd, h, wd));
       mesh.setMatrixAt(count, m4);
       const tint = 0.95 + 0.3 * H(6);
-      colour.copy(kinds[k] ?? kinds[0]).multiplyScalar(tint * 1.05);
+      colour.copy(kinds[k] ?? kinds[0]).multiplyScalar(tint * 1.05 * (isBush ? 1 : lawnShade));
       colour.g *= 1.04 + 0.08 * patch;
       if (isBush) colour.lerp(LEAVES[Math.floor(H(15) * LEAVES.length)], 0.3 + 0.5 * H(11));
       if (spec.dry) colour.lerp(spec.bush ? DRY : STRAW, spec.dry * H(8));
